@@ -52,10 +52,24 @@ The framework ships with:
 ```
 
 Everything above the `broker/` package is broker-agnostic and is what
-this repository ships. The `broker/` package itself ships only the
+this repository ships. The `broker/` package itself ships the
 `BrokerClient` Protocol, the neutral dataclasses crossing the
-boundary, and an inert `StubBrokerClient`. Wire your venue's SDK
-against `BrokerClient` to go live.
+boundary, an inert `StubBrokerClient`, and `IBKRAdapter` — a reference
+adapter built on `ib_insync` against Interactive Brokers' TWS /
+IB Gateway. See `src/propfirmbot/broker/ibkr_setup.md` for the
+paper-trading walkthrough; wire any other venue's SDK against
+`BrokerClient` the same way.
+
+### Cost to run
+
+- **Paper trading via IBKR**: $0 — paper account is free, includes
+  delayed market data.
+- **Live CME futures data** (required to trade MGC / ES / NQ / CL
+  intraday with real-time bars): roughly $10/month per exchange bundle,
+  set on your IBKR account.
+- **Commissions**: paper is $0; live MGC is ~$0.85 / round-turn under
+  IBKR's tiered schedule. Always audit the current schedule yourself
+  before going live.
 
 ## Implementing a broker adapter
 

@@ -9,9 +9,22 @@ confluence / execution layers above and any real broker SDK below.
   (`Order`, `Position`, `Fill`, `BarRecord`, `Account`, `Contract`,
   `PlacedOrder`).
 - `stub_adapter.py` — `StubBrokerClient`, which raises
-  `NotImplementedError` on every method. Useful for tests that mock
-  individual methods and for backtests that read entirely from a local
-  bar cache without ever touching the network.
+  `NotImplementedError` on every method. Useful as the starting point
+  for a new adapter, for tests that mock individual methods, and for
+  backtests that read entirely from a local bar cache without ever
+  touching the network.
+- `ibkr_adapter.py` — `IBKRAdapter`, the reference concrete adapter,
+  built on `ib_insync` (BSD-2-Clause) against Interactive Brokers'
+  TWS / IB Gateway socket API.
+- `ibkr_setup.md` — paper-trading setup guide (open the account,
+  install TWS / Gateway, enable the API, wire it into the coordinator).
+
+## Adapters
+
+| Adapter             | Venue / SDK                  | Status     | Notes                              |
+|---------------------|------------------------------|------------|------------------------------------|
+| `StubBrokerClient`  | none                         | inert      | template for new adapters          |
+| `IBKRAdapter`       | Interactive Brokers / `ib_insync` | reference  | futures-first; see `ibkr_setup.md` |
 
 ## What's *not* in here
 
