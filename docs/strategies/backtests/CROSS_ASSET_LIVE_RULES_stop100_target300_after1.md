@@ -1,0 +1,26 @@
+# Cross-asset backtest under LIVE RULES
+
+- Daily loss limit: $750
+- Per-trade caps: $150 (normal) / $200 (≥2-family confluence, qty×2)
+- Max trades per Globex day: 3 (auto-reset at day rollover)
+- Filters active: ContextFilter + LevelConfluenceFilter + ConfluenceGate
+- Trading bindings: MGC only. Context-only bindings: MES, MNQ, MCL, SIL.
+
+## Headline
+
+| Metric | Value |
+|--------|-------|
+| Total fires | 1 |
+| Total vetoes | 0 |
+| Win rate | 100% |
+| Gross $ | $+1,462.00 |
+| Net $ (after commission) | **$+1,461.26** |
+| Trading days | 45 |
+| Avg net / day | $+32.47 |
+| 3-trade-cap days | 0 of 45 |
+
+## Fire log
+
+| Day | Time ET | Side | Qty | Entry | Stop | TP | Outcome | $ | Note |
+|-----|---------|------|-----|-------|------|----|---------|----|------|
+| 2026-03-23 | 04:30 | BUY | 1 | 4272.60 | 4128.50 | 4704.90 | eod | $+1,462.00 | confluence(mgc) rate=1.32 kz=kz_london |

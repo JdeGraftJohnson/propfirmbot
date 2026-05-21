@@ -1,0 +1,692 @@
+//@version=6
+indicator("MGC Fibonacci Probability", shorttitle="MGC◆FIB", overlay=true,
+          max_lines_count=300, max_boxes_count=60, max_labels_count=250)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  MGC FIBONACCI PROBABILITY  |  Pine Script v6  — Statistical Edition
+//
+//  Anchor : Previous 9 AM–5 PM ET session high / low
+//  Primary : 50%, 61.8%  (transcript: smart money re-entry zones)
+//  Deep    : 88.6%       (harmonic Bat level, final defence before invalidation)
+//  Refs    : 38.2%, 78.6% (dim, display-only)
+//  Target  : -0.272 extension (transcript's explicit price target tip)
+//
+//  Probability engine (Cond A + Cond B, no BART):
+//    A — direction flip ≥ rev_pts within rev_window after fib touch
+//    B — price breaks level then closes back on reversal side
+//    Strength: 0=none  1=one  2=both
+//
+//  Statistical confidence layer (wraps hit-rate, from recovered chat history):
+//    t-test   : Is mean post-touch return significantly positive?
+//               t = mean_ret / (std_dev / √n)   → p<0.10 or p<0.05
+//    Binomial : Is win-rate significantly above 50% (random)?
+//               z = (wins - n·0.5) / √(n·0.25)  → p<0.10 or p<0.05
+//    Wilson CI : 95% confidence interval on the displayed probability
+//               Avoids p-hat instability on small samples
+//    Result   : HIGH ★ / MED ◆ / LOW / INSUFF shown alongside each %
+//
+//  Volume Node Confluence : real-time volume-at-price bins during session
+//    Fib level's bin ≥ vnp_mult × avg bin → flag as VN; add bonus to prob
+//
+//  NOTE — critical values use large-sample z-approximation.
+//  For n < 10 the displayed confidence is slightly liberal; treat as indicative.
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+g1 = "① Reference Session Window (ET)"
+ref_sh = input.int(9,  "Start hour",  minval=0, maxval=23, group=g1)
+ref_sm = input.int(0,  "Start min",   minval=0, maxval=59, group=g1)
+ref_eh = input.int(17, "End hour",    minval=0, maxval=23, group=g1)
+ref_em = input.int(0,  "End min",     minval=0, maxval=59, group=g1)
+
+g2 = "② Fibonacci Levels"
+show_fib  = input.bool(true,  "Show fib lines",                 group=g2)
+show_382  = input.bool(false, "Show 38.2% (reference, dim)",    group=g2)
+show_786  = input.bool(false, "Show 78.6% (invalidation, dim)", group=g2)
+show_886  = input.bool(true,  "Show 88.6% (deep reversal)",     group=g2)
+show_ext  = input.bool(true,  "Show -0.272 extension (target)", group=g2)
+dir_mode  = input.string("Auto", "Direction",
+                          options=["Auto","Bullish","Bearish"], group=g2,
+                          tooltip="Auto = prev session close vs midpoint.")
+
+g3 = "③ Probability"
+roll_n    = input.int(5,     "Rolling days",                     minval=3, maxval=15, group=g3)
+rev_pts   = input.float(3.0, "Reversal threshold pts (Cond A)",  minval=0.5, step=0.5, group=g3)
+touch_pts = input.float(1.0, "Touch zone width ±pts",            minval=0.1, step=0.1, group=g3)
+rev_win   = input.int(30,    "Reversal window (min)",            minval=5, maxval=90,  group=g3)
+gold_pct  = input.float(60.0,"Golden threshold (%)",             minval=50.0, maxval=99.0, step=5.0, group=g3)
+super_pct = input.float(80.0,"Super-golden threshold (%)",       minval=50.0, maxval=99.0, step=5.0, group=g3)
+
+g4 = "④ Volume Node Confluence"
+use_vnp   = input.bool(true,  "Enable volume node check",        group=g4)
+vnp_bins  = input.int(20,     "Price bins (resolution)",         minval=5, maxval=50, group=g4)
+vnp_mult  = input.float(1.5,  "High-volume threshold (× avg bin)", minval=1.0, step=0.1, group=g4)
+vnp_bonus = input.float(15.0, "Confluence probability bonus (%)",  minval=0.0, step=5.0, group=g4)
+
+g5 = "⑤ Confirmation Candles"
+use_conf  = input.bool(true,  "Enable confirmation markers",     group=g5)
+wick_min  = input.float(0.55, "Min wick-to-range ratio",         minval=0.3, maxval=0.9, step=0.05, group=g5)
+
+g6 = "⑥ Display"
+show_lbl  = input.bool(true, "Probability labels",   group=g6)
+show_bg   = input.bool(true, "Shade touch zones",    group=g6)
+show_dash = input.bool(true, "Dashboard table",      group=g6)
+
+// ─── COLORS ──────────────────────────────────────────────────────────────────
+C_50    = color.new(#FFD700, 20)
+C_618   = color.new(#FF8C00, 15)
+C_886   = color.new(#E74C3C, 20)
+C_DIM   = color.new(color.gray, 55)
+C_EXT   = color.new(#00CED1, 25)
+C_ANC   = color.new(color.gray, 65)
+C_GOLD  = color.new(#FFD700, 50)
+C_SGOLD = color.new(#FF8C00, 35)
+C_VNP   = color.new(#9B59B6, 35)
+C_BULL  = color.new(#00d4aa, 0)
+C_BEAR  = color.new(#ff4757, 0)
+C_HIGH  = color.new(#2ECC71, 30)
+C_MED   = color.new(#F39C12, 40)
+C_WHITE = color.white
+C_DARK  = color.new(#111111, 20)
+
+// ─── TIME ────────────────────────────────────────────────────────────────────
+TZ   = "America/New_York"
+et_h = hour(time,   TZ)
+et_m = minute(time, TZ)
+et_t = et_h * 100 + et_m
+
+ref_s = ref_sh * 100 + ref_sm
+ref_e = ref_eh * 100 + ref_em
+
+bool in_ref  = et_t >= ref_s and et_t < ref_e
+bool ref_ent = in_ref and not in_ref[1]
+bool ref_ext = not in_ref and in_ref[1]
+
+bool in_mgc      = not na(time("1", "1800-1700", TZ))
+bool mgc_new_day = et_t >= 1800 and et_t[1] < 1800
+
+bool tf_warn = timeframe.in_seconds() > 15 * 60
+
+// ─── REFERENCE SESSION TRACKER ───────────────────────────────────────────────
+var float ref_hi    = na
+var float ref_lo    = na
+var float ref_close = na
+var float prev_hi    = na
+var float prev_lo    = na
+var float prev_close = na
+
+if ref_ent
+    ref_hi    := high
+    ref_lo    := low
+    ref_close := close
+
+if in_ref and not ref_ent
+    ref_hi    := math.max(ref_hi, high)
+    ref_lo    := math.min(ref_lo, low)
+    ref_close := close
+
+if ref_ext
+    prev_hi    := ref_hi
+    prev_lo    := ref_lo
+    prev_close := ref_close
+
+// ─── DIRECTION DETECTION ─────────────────────────────────────────────────────
+// Majority vote over the 3 most recently completed candles (bars [1], [2], [3]).
+// A bar is bullish if close > open. 2-of-3 needed to flip direction.
+// Updates every bar — works correctly on any timeframe. Replaces single-close
+// session-midpoint check which was too noisy (one candle, one data point).
+int   _bv   = (close[1] > open[1] ? 1 : 0) + (close[2] > open[2] ? 1 : 0) + (close[3] > open[3] ? 1 : 0)
+bool  is_bull = dir_mode == "Bullish" ? true : dir_mode == "Bearish" ? false : _bv >= 2
+
+// ─── FIBONACCI LEVELS ─────────────────────────────────────────────────────────
+// FIX CE10013: nested ternary on one line (was split across lines 149-150)
+float fib_rng = na(prev_hi) or na(prev_lo) ? na : prev_hi - prev_lo
+float fib_0   = prev_lo
+float fib_100 = prev_hi
+float fib_382 = na(fib_rng) ? na : prev_lo + 0.382 * fib_rng
+float fib_500 = na(fib_rng) ? na : prev_lo + 0.500 * fib_rng
+float fib_618 = na(fib_rng) ? na : prev_lo + 0.618 * fib_rng
+float fib_786 = na(fib_rng) ? na : prev_lo + 0.786 * fib_rng
+float fib_886 = na(fib_rng) ? na : prev_lo + 0.886 * fib_rng
+float fib_ext = na(fib_rng) ? na : is_bull ? prev_hi + 0.272 * fib_rng : prev_lo - 0.272 * fib_rng
+
+// ─── VOLUME NODE CONFLUENCE ───────────────────────────────────────────────────
+var array<float> vn_vol = array.new<float>(50, 0.0)
+var float        vn_lo  = na
+var float        vn_bsz = na
+var float        vn_tot = 0.0
+
+if mgc_new_day and not na(fib_500)
+    float lo_pad = fib_0   - fib_rng * 0.1
+    float hi_pad = fib_100 + fib_rng * 0.1
+    vn_lo  := lo_pad
+    vn_bsz := (hi_pad - lo_pad) / vnp_bins
+    vn_tot := 0.0
+    for i = 0 to 49
+        array.set(vn_vol, i, 0.0)
+
+if in_mgc and not na(vn_bsz) and vn_bsz > 0
+    vn_tot += volume
+    int b_lo = math.max(0, math.min(vnp_bins - 1, int((low  - vn_lo) / vn_bsz)))
+    int b_hi = math.max(0, math.min(vnp_bins - 1, int((high - vn_lo) / vn_bsz)))
+    float vpp = volume / math.max(1, b_hi - b_lo + 1)
+    for b = b_lo to b_hi
+        array.set(vn_vol, b, array.get(vn_vol, b) + vpp)
+
+is_vn_hot(float fp) =>
+    if na(fp) or na(vn_bsz) or vn_bsz <= 0 or na(vn_lo) or vn_tot <= 0
+        false
+    else
+        int   b       = math.max(0, math.min(vnp_bins - 1, int((fp - vn_lo) / vn_bsz)))
+        float avg_bin = vn_tot / vnp_bins
+        avg_bin > 0 and array.get(vn_vol, b) >= avg_bin * vnp_mult
+
+bool vn_50  = use_vnp and is_vn_hot(fib_500)
+bool vn_618 = use_vnp and is_vn_hot(fib_618)
+bool vn_886 = use_vnp and is_vn_hot(fib_886)
+
+// ─── STATISTICAL HELPERS ──────────────────────────────────────────────────────
+//
+//  t-test on forward returns
+//    H0: mean return after fib touch = 0 (no edge)
+//    H1: mean return > 0 (there IS an edge, one-tailed)
+//    Critical values (large-sample, approximate for n<10):
+//      p<0.10 → t > 1.282
+//      p<0.05 → t > 1.645
+//
+t_stat_val(array<float> rets, int ns) =>
+    int n = math.min(ns, roll_n)
+    if n < 3
+        0.0
+    else
+        float s = 0.0
+        float sq = 0.0
+        for i = 0 to n - 1
+            float r = array.get(rets, i)
+            s  += r
+            sq += r * r
+        float mn  = s / n
+        float vari = (sq - n * mn * mn) / math.max(1, n - 1)
+        float sd  = math.sqrt(math.max(0.0, vari))
+        sd > 0 ? mn / (sd / math.sqrt(float(n))) : 0.0
+
+//  Binomial z-score
+//    H0: win-rate p = 0.5 (coin flip)
+//    H1: p > 0.5 (one-tailed)
+//    Critical values same as above
+//
+binom_z_val(int wins_all, int fib_total) =>
+    // Uses ALL observations (uncapped) for full statistical power
+    int n = fib_total
+    if n < 5
+        0.0
+    else
+        float se = math.sqrt(0.25 / float(n))
+        se > 0 ? (float(wins_all) / float(n) - 0.5) / se : 0.0
+
+//  Wilson Score 95% CI on the hit-rate proportion
+//    Returns [lower%, upper%]  (0–100 scale)
+//    More accurate than normal CI for small samples
+//
+wilson_bounds(array<int> h, int ns) =>
+    int n = math.min(ns, roll_n)
+    if n < 2
+        [0.0, 100.0]
+    else
+        int wins = 0
+        for i = 0 to n - 1
+            if array.get(h, i) > 0
+                wins += 1
+        float z    = 1.96
+        float z2   = z * z
+        float denom = float(n) + z2
+        float ctr  = (float(wins) + z2 / 2.0) / denom
+        float marg = z * math.sqrt((float(wins) * float(n - wins) / float(n) + z2 / 4.0)) / denom
+        float lo   = math.max(0.0, ctr - marg) * 100.0
+        float hi   = math.min(1.0, ctr + marg) * 100.0
+        [lo, hi]
+
+//  Confidence label from t-stat + binomial z
+//    HIGH ★  — both tests significant at p<0.05
+//    MED  ◆  — at least one significant at p<0.05
+//    TREND   — at least one borderline at p<0.10
+//    LOW     — below thresholds
+//    INSUFF  — not enough data
+//
+conf_label(float t, float bz, int ns) =>
+    // ns here should be fib_total (uncapped) for accurate gating
+    if ns < 5
+        "INSUFF"
+    else if t >= 1.645 and bz >= 1.645
+        "HIGH ★"
+    else if t >= 1.645 or bz >= 1.645
+        "MED ◆"
+    else if t >= 1.282 or bz >= 1.282
+        "TREND"
+    else
+        "LOW"
+
+conf_color(string lbl) =>
+    lbl == "HIGH ★" ? C_HIGH : lbl == "MED ◆" ? C_MED : C_DIM
+
+// ─── PROBABILITY UDT ─────────────────────────────────────────────────────────
+// hist_ret stores the signed net return for each scored day (direction-normalised)
+// Used by t_stat_val to determine if the edge is statistically meaningful.
+type FibLvl
+    bool          touched
+    int           touch_ms
+    float         touch_open
+    float         r_hi
+    float         r_lo
+    float         r_cl
+    bool          r_bu
+    bool          r_bd
+    bool          in_rev
+    bool          scored
+    array<int>    hist
+    array<float>  hist_ret
+    int           di
+    int           ns
+    int           wins_all
+    int           fib_total
+
+// fib_prob: rolling hit-rate from circular buffer
+fib_prob(array<int> h, int ns) =>
+    if ns == 0
+        float(na)
+    else
+        int days = math.min(ns, roll_n)
+        int  rev = 0
+        for i = 0 to days - 1
+            if array.get(h, i) > 0
+                rev += 1
+        float(rev) / float(days) * 100.0
+
+// fib_score: dual-condition scorer (Cond A + Cond B)
+fib_score(float t_open, float r_cl, float r_hi, float r_lo, float lvl, bool r_bu, bool r_bd) =>
+    float net  = r_cl - t_open
+    bool cond_a = is_bull ? net >= rev_pts : net <= -rev_pts
+    bool cond_b = is_bull ? r_bd and r_cl > lvl : r_bu and r_cl < lvl
+    (cond_a ? 1 : 0) + (cond_b ? 1 : 0)
+
+// proc_fib: state machine — detect touch → track window → score → store
+proc_fib(FibLvl s, float lvl) =>
+    if not in_mgc or na(lvl)
+        s.touched := false
+        s.in_rev  := false
+
+    if mgc_new_day
+        s.touched := false
+        s.in_rev  := false
+        s.scored  := false
+
+    if in_mgc and not na(lvl)
+        bool at = math.abs(close - lvl) <= touch_pts or
+                  (low <= lvl + touch_pts and high >= lvl - touch_pts)
+
+        if at and not s.touched and not s.scored
+            s.touched    := true
+            s.touch_ms   := time
+            s.touch_open := close
+            s.r_hi       := high
+            s.r_lo       := low
+            s.r_cl       := close
+            s.r_bu       := false
+            s.r_bd       := false
+            s.in_rev     := true
+
+        if s.in_rev and not s.scored
+            float elapsed = (time - s.touch_ms) / 60000.0
+            s.r_hi := math.max(s.r_hi, high)
+            s.r_lo := math.min(s.r_lo, low)
+            s.r_cl := close
+            if high > lvl + touch_pts
+                s.r_bu := true
+            if low  < lvl - touch_pts
+                s.r_bd := true
+
+            if elapsed >= rev_win
+                int str = fib_score(s.touch_open, s.r_cl, s.r_hi, s.r_lo, lvl, s.r_bu, s.r_bd)
+                // Direction-normalised return: positive = reversal went the right way
+                float ret = is_bull ? (s.r_cl - s.touch_open) : (s.touch_open - s.r_cl)
+                array.set(s.hist,     s.di, str)
+                array.set(s.hist_ret, s.di, ret)
+                s.di        := (s.di + 1) % roll_n
+                s.ns        := math.min(s.ns + 1, 15)
+                s.wins_all  := s.wins_all + (str > 0 ? 1 : 0)
+                s.fib_total := s.fib_total + 1
+                s.in_rev    := false
+                s.scored    := true
+
+// ─── INSTANCES ───────────────────────────────────────────────────────────────
+var FibLvl f50  = FibLvl.new(false, 0, na, na, na, na, false, false, false, false,
+                               array.new<int>(15, 0), array.new<float>(15, 0.0), 0, 0, 0, 0)
+var FibLvl f618 = FibLvl.new(false, 0, na, na, na, na, false, false, false, false,
+                               array.new<int>(15, 0), array.new<float>(15, 0.0), 0, 0, 0, 0)
+var FibLvl f886 = FibLvl.new(false, 0, na, na, na, na, false, false, false, false,
+                               array.new<int>(15, 0), array.new<float>(15, 0.0), 0, 0, 0, 0)
+
+proc_fib(f50,  fib_500)
+proc_fib(f618, fib_618)
+proc_fib(f886, fib_886)
+
+// ─── PROBABILITIES + STATISTICAL RATINGS ─────────────────────────────────────
+// Raw hit-rate
+float raw_p50  = fib_prob(f50.hist,  f50.ns)
+float raw_p618 = fib_prob(f618.hist, f618.ns)
+float raw_p886 = fib_prob(f886.hist, f886.ns)
+
+// With volume node bonus
+float p50  = na(raw_p50)  ? na : math.min(99.0, raw_p50  + (vn_50  ? vnp_bonus : 0.0))
+float p618 = na(raw_p618) ? na : math.min(99.0, raw_p618 + (vn_618 ? vnp_bonus : 0.0))
+float p886 = na(raw_p886) ? na : math.min(99.0, raw_p886 + (vn_886 ? vnp_bonus : 0.0))
+
+// t-statistics and binomial z-scores
+float t50   = t_stat_val(f50.hist_ret,  f50.ns)
+float t618  = t_stat_val(f618.hist_ret, f618.ns)
+float t886  = t_stat_val(f886.hist_ret, f886.ns)
+float bz50  = binom_z_val(f50.wins_all,  f50.fib_total)
+float bz618 = binom_z_val(f618.wins_all, f618.fib_total)
+float bz886 = binom_z_val(f886.wins_all, f886.fib_total)
+
+// Confidence labels
+string conf50  = conf_label(t50,  bz50,  f50.fib_total)
+string conf618 = conf_label(t618, bz618, f618.fib_total)
+string conf886 = conf_label(t886, bz886, f886.fib_total)
+
+// Wilson 95% CI bounds
+[w50_lo,  w50_hi]  = wilson_bounds(f50.hist,  f50.ns)
+[w618_lo, w618_hi] = wilson_bounds(f618.hist, f618.ns)
+[w886_lo, w886_hi] = wilson_bounds(f886.hist, f886.ns)
+
+// Alert edge-detection (UDT fields aren't series, so track separately)
+var bool prev_t50  = false
+var bool prev_t618 = false
+var bool prev_t886 = false
+bool just_t50  = f50.touched  and not prev_t50
+bool just_t618 = f618.touched and not prev_t618
+bool just_t886 = f886.touched and not prev_t886
+prev_t50  := f50.touched
+prev_t618 := f618.touched
+prev_t886 := f886.touched
+
+// ─── DISPLAY HELPERS ─────────────────────────────────────────────────────────
+prob_str(float p) =>
+    if na(p)
+        "–"
+    else
+        str.tostring(math.round(p)) + "%" + (p >= super_pct ? " ★" : p >= gold_pct ? " ◆" : "")
+
+prob_full_str(float p, string conf) =>
+    if na(p)
+        "– [" + conf + "]"
+    else
+        str.tostring(math.round(p)) + "%" + (p >= super_pct ? " ★" : p >= gold_pct ? " ◆" : "") + "  [" + conf + "]"
+
+ci_str(float lo, float hi) =>
+    "CI " + str.tostring(math.round(lo)) + "–" + str.tostring(math.round(hi)) + "%"
+
+// ─── CONFIRMATION CANDLES ─────────────────────────────────────────────────────
+float c_range  = high - low
+bool  near_fib = not na(fib_500) and
+                 (math.abs(close - fib_500) <= touch_pts * 2 or
+                  math.abs(close - fib_618) <= touch_pts * 2 or
+                  math.abs(close - fib_886) <= touch_pts * 2)
+bool  bull_pin = use_conf and near_fib and is_bull and in_mgc and
+                 c_range > 0 and close > open and
+                 ((close - low) / c_range) >= wick_min
+bool  bear_pin = use_conf and near_fib and not is_bull and in_mgc and
+                 c_range > 0 and close < open and
+                 ((high - close) / c_range) >= wick_min
+
+// ─── FIB LINES — created each session, freeze on session end ─────────────────
+var line ln_50  = na
+var line ln_618 = na
+var line ln_886 = na
+var line ln_382 = na
+var line ln_786 = na
+var line ln_ext = na
+var line ln_0   = na
+var line ln_100 = na
+
+if mgc_new_day and not na(fib_500) and show_fib
+    ln_50  := line.new(bar_index, fib_500, bar_index, fib_500, color=C_50,  style=line.style_solid,  width=2)
+    ln_618 := line.new(bar_index, fib_618, bar_index, fib_618, color=C_618, style=line.style_solid,  width=2)
+    ln_0   := line.new(bar_index, fib_0,   bar_index, fib_0,   color=C_ANC, style=line.style_dotted, width=1)
+    ln_100 := line.new(bar_index, fib_100, bar_index, fib_100, color=C_ANC, style=line.style_dotted, width=1)
+
+if mgc_new_day and not na(fib_886) and show_fib and show_886
+    ln_886 := line.new(bar_index, fib_886, bar_index, fib_886, color=C_886, style=line.style_solid,  width=2)
+
+if mgc_new_day and not na(fib_382) and show_fib and show_382
+    ln_382 := line.new(bar_index, fib_382, bar_index, fib_382, color=C_DIM, style=line.style_dashed, width=1)
+
+if mgc_new_day and not na(fib_786) and show_fib and show_786
+    ln_786 := line.new(bar_index, fib_786, bar_index, fib_786, color=C_DIM, style=line.style_dashed, width=1)
+
+if mgc_new_day and not na(fib_ext) and show_fib and show_ext
+    ln_ext := line.new(bar_index, fib_ext, bar_index, fib_ext, color=C_EXT, style=line.style_dashed, width=1)
+
+// Extend all active lines to current bar during MGC session
+if in_mgc
+    if not na(ln_50)
+        line.set_x2(ln_50,  bar_index)
+    if not na(ln_618)
+        line.set_x2(ln_618, bar_index)
+    if not na(ln_886)
+        line.set_x2(ln_886, bar_index)
+    if not na(ln_0)
+        line.set_x2(ln_0,   bar_index)
+    if not na(ln_100)
+        line.set_x2(ln_100, bar_index)
+    if not na(ln_382)
+        line.set_x2(ln_382, bar_index)
+    if not na(ln_786)
+        line.set_x2(ln_786, bar_index)
+    if not na(ln_ext)
+        line.set_x2(ln_ext, bar_index)
+
+// ─── LABELS ───────────────────────────────────────────────────────────────────
+var label lbl_50  = na
+var label lbl_618 = na
+var label lbl_886 = na
+var label lbl_382 = na
+var label lbl_786 = na
+var label lbl_ext = na
+var label lbl_0   = na
+var label lbl_100 = na
+
+if mgc_new_day and not na(fib_500) and show_fib and show_lbl
+    if not na(lbl_50)
+        label.delete(lbl_50)
+    if not na(lbl_618)
+        label.delete(lbl_618)
+    if not na(lbl_0)
+        label.delete(lbl_0)
+    if not na(lbl_100)
+        label.delete(lbl_100)
+    string d_s = is_bull ? "↑ Bounce" : "↓ Reject"
+    lbl_50  := label.new(bar_index, fib_500, "50%  –\n" + d_s, style=label.style_label_left, color=C_50,  textcolor=color.black, size=size.small)
+    lbl_618 := label.new(bar_index, fib_618, "61.8%  –\n" + d_s, style=label.style_label_left, color=C_618, textcolor=color.black, size=size.small)
+    lbl_0   := label.new(bar_index, fib_0,   "0%", style=label.style_label_left, color=C_ANC, textcolor=C_WHITE, size=size.tiny)
+    lbl_100 := label.new(bar_index, fib_100, "100%", style=label.style_label_left, color=C_ANC, textcolor=C_WHITE, size=size.tiny)
+
+if mgc_new_day and show_fib and show_lbl and show_886 and not na(fib_886)
+    if not na(lbl_886)
+        label.delete(lbl_886)
+    string d_s = is_bull ? "↑ Deep Bounce" : "↓ Deep Reject"
+    lbl_886 := label.new(bar_index, fib_886, "88.6%  –\n" + d_s, style=label.style_label_left, color=C_886, textcolor=C_WHITE, size=size.small)
+
+if mgc_new_day and show_fib and show_lbl and show_382 and not na(fib_382)
+    if not na(lbl_382)
+        label.delete(lbl_382)
+    lbl_382 := label.new(bar_index, fib_382, "38.2% (ref)", style=label.style_label_left, color=C_DIM, textcolor=C_WHITE, size=size.tiny)
+
+if mgc_new_day and show_fib and show_lbl and show_786 and not na(fib_786)
+    if not na(lbl_786)
+        label.delete(lbl_786)
+    lbl_786 := label.new(bar_index, fib_786, "78.6% (invalid.)", style=label.style_label_left, color=C_DIM, textcolor=C_WHITE, size=size.tiny)
+
+if mgc_new_day and show_fib and show_lbl and show_ext and not na(fib_ext)
+    if not na(lbl_ext)
+        label.delete(lbl_ext)
+    lbl_ext := label.new(bar_index, fib_ext, "-0.272 (target)", style=label.style_label_left, color=C_EXT, textcolor=C_WHITE, size=size.small)
+
+// Update primary labels live (probability + confidence changes bar by bar)
+if in_mgc and show_fib and show_lbl and not na(lbl_50) and not na(fib_500)
+    string d_s    = is_bull ? "↑ Bounce" : "↓ Reject"
+    string vn50   = vn_50  ? " +VN" : ""
+    string vn618  = vn_618 ? " +VN" : ""
+    string vn886  = vn_886 ? " +VN" : ""
+    color  lc50   = not na(p50)  and p50  >= super_pct ? C_SGOLD : not na(p50)  and p50  >= gold_pct ? C_GOLD : C_50
+    color  lc618  = not na(p618) and p618 >= super_pct ? C_SGOLD : not na(p618) and p618 >= gold_pct ? C_GOLD : C_618
+    color  lc886  = not na(p886) and p886 >= super_pct ? C_SGOLD : not na(p886) and p886 >= gold_pct ? C_GOLD : C_886
+    label.set_x(lbl_50,  bar_index + 3)
+    label.set_text(lbl_50,  "50%  " + prob_str(p50) + vn50 + "  " + conf50 + "\n" + d_s)
+    label.set_color(lbl_50,  lc50)
+    label.set_x(lbl_618, bar_index + 3)
+    label.set_text(lbl_618, "61.8%  " + prob_str(p618) + vn618 + "  " + conf618 + "\n" + d_s)
+    label.set_color(lbl_618, lc618)
+    label.set_x(lbl_0,   bar_index + 3)
+    label.set_x(lbl_100, bar_index + 3)
+
+if in_mgc and show_fib and show_lbl and show_886 and not na(lbl_886) and not na(fib_886)
+    string d_s   = is_bull ? "↑ Deep Bounce" : "↓ Deep Reject"
+    string vn886 = vn_886 ? " +VN" : ""
+    color  lc886 = not na(p886) and p886 >= super_pct ? C_SGOLD : not na(p886) and p886 >= gold_pct ? C_GOLD : C_886
+    label.set_x(lbl_886,  bar_index + 3)
+    label.set_text(lbl_886, "88.6%  " + prob_str(p886) + vn886 + "  " + conf886 + "\n" + d_s)
+    label.set_color(lbl_886, lc886)
+
+// ─── BACKGROUND SHADING ───────────────────────────────────────────────────────
+bool at_50z  = not na(fib_500) and math.abs(close - fib_500) <= touch_pts
+bool at_618z = not na(fib_618) and math.abs(close - fib_618) <= touch_pts
+bool at_886z = not na(fib_886) and math.abs(close - fib_886) <= touch_pts
+
+bool is_50sg  = show_bg and at_50z  and not na(p50)  and p50  >= super_pct
+bool is_618sg = show_bg and at_618z and not na(p618) and p618 >= super_pct
+bool is_886sg = show_bg and at_886z and not na(p886) and p886 >= super_pct
+bool is_50g   = show_bg and at_50z  and not na(p50)  and p50  >= gold_pct and not is_50sg
+bool is_618g  = show_bg and at_618z and not na(p618) and p618 >= gold_pct and not is_618sg
+bool is_886g  = show_bg and at_886z and not na(p886) and p886 >= gold_pct and not is_886sg
+
+bgcolor(is_50sg  or is_618sg  or is_886sg        ? color.new(C_SGOLD, 78) : na, title="★ Super-Golden Fib Zone")
+bgcolor((is_50g  or is_618g   or is_886g)        ? color.new(C_GOLD,  88) : na, title="◆ Golden Fib Zone")
+bgcolor(use_vnp and (vn_50 or vn_618 or vn_886) and (at_50z or at_618z or at_886z) ? color.new(C_VNP, 92) : na, title="Volume Node Confluence")
+
+// ─── CONFIRMATION CANDLE MARKERS ──────────────────────────────────────────────
+plotshape(bull_pin, title="Bullish Fib Confirmation",
+          style=shape.triangleup, location=location.belowbar, color=C_BULL, size=size.small)
+plotshape(bear_pin, title="Bearish Fib Confirmation",
+          style=shape.triangledown, location=location.abovebar, color=C_BEAR, size=size.small)
+
+// ─── TIMEFRAME WARNING ────────────────────────────────────────────────────────
+var label tf_lbl = na
+
+if barstate.islast and tf_warn
+    if not na(tf_lbl)
+        label.delete(tf_lbl)
+    tf_lbl := label.new(bar_index, ta.highest(high, 20),
+                          "⚠ TF > 15-min" + "\nFib anchor precision reduced." + "\nBest on 1-min / 5-min.",
+                          style=label.style_label_down, color=color.new(color.orange, 20),
+                          textcolor=C_WHITE, size=size.small)
+
+// ─── DASHBOARD TABLE ─────────────────────────────────────────────────────────
+// 5 columns: Level | Price | Prob % (CI) | Confidence | Days / VN
+// 9 rows   : Header + Ref + 50% + 61.8% + 88.6% + Ext + Ref dim + Legend
+var table dash = na
+
+if barstate.islast and show_dash
+    if not na(dash)
+        table.delete(dash)
+
+    dash := table.new(position.bottom_right, 5, 9,
+                       border_color=color.new(color.gray, 30), border_width=1,
+                       bgcolor=C_DARK, frame_color=color.new(color.gray, 20), frame_width=1)
+
+    color HH = color.new(color.gray, 50)
+
+    // Header
+    table.cell(dash, 0, 0, "Level",      bgcolor=HH, text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 1, 0, "Price",      bgcolor=HH, text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 2, 0, "Prob% (CI)", bgcolor=HH, text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 3, 0, "Stat Conf",  bgcolor=HH, text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 4, 0, "Days / VN",  bgcolor=HH, text_color=C_WHITE, text_size=size.small)
+
+    // Reference range row
+    string rng_s = na(prev_hi) ? "Awaiting..." : str.tostring(prev_hi, "#.##") + " / " + str.tostring(prev_lo, "#.##")
+    string dir_l = is_bull ? "▲ Bullish" : "▼ Bearish"
+    color  dir_c = is_bull ? C_BULL : C_BEAR
+    table.cell(dash, 0, 1, "Ref Range",  text_color=color.new(color.gray, 20), text_size=size.tiny)
+    table.cell(dash, 1, 1, rng_s,        text_color=C_WHITE, text_size=size.tiny)
+    table.cell(dash, 2, 1, dir_l,        text_color=dir_c, text_size=size.tiny)
+    table.cell(dash, 3, 1, na(fib_rng) ? "–" : str.tostring(fib_rng, "#.##") + "pt", text_color=color.new(color.gray,20), text_size=size.tiny)
+    table.cell(dash, 4, 1, "9AM–5PM ET", text_color=color.new(color.gray, 30), text_size=size.tiny)
+
+    // 50% row
+    color c50r = not na(p50) ? (p50 >= super_pct ? C_SGOLD : p50 >= gold_pct ? C_GOLD : color.new(#FFD700, 50)) : HH
+    color cc50 = conf_color(conf50)
+    table.cell(dash, 0, 2, "50.0%",      text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 1, 2, na(fib_500) ? "–" : str.tostring(fib_500, "#.##"), text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 2, 2, prob_str(p50) + "\n" + ci_str(w50_lo, w50_hi), bgcolor=c50r, text_color=color.black, text_size=size.small)
+    table.cell(dash, 3, 2, conf50,       bgcolor=cc50, text_color=color.black, text_size=size.small)
+    table.cell(dash, 4, 2, str.tostring(f50.ns) + "d" + (vn_50 ? " +VN" : ""), text_color=C_WHITE, text_size=size.small)
+
+    // 61.8% row
+    color c618r = not na(p618) ? (p618 >= super_pct ? C_SGOLD : p618 >= gold_pct ? C_GOLD : color.new(#FF8C00, 40)) : HH
+    color cc618 = conf_color(conf618)
+    table.cell(dash, 0, 3, "61.8%",      text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 1, 3, na(fib_618) ? "–" : str.tostring(fib_618, "#.##"), text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 2, 3, prob_str(p618) + "\n" + ci_str(w618_lo, w618_hi), bgcolor=c618r, text_color=color.black, text_size=size.small)
+    table.cell(dash, 3, 3, conf618,      bgcolor=cc618, text_color=color.black, text_size=size.small)
+    table.cell(dash, 4, 3, str.tostring(f618.ns) + "d" + (vn_618 ? " +VN" : ""), text_color=C_WHITE, text_size=size.small)
+
+    // 88.6% row
+    color c886r = not na(p886) ? (p886 >= super_pct ? C_SGOLD : p886 >= gold_pct ? C_GOLD : color.new(#E74C3C, 50)) : HH
+    color cc886 = conf_color(conf886)
+    table.cell(dash, 0, 4, "88.6%",      text_color=color.new(#E74C3C, 0), text_size=size.small)
+    table.cell(dash, 1, 4, na(fib_886) ? "–" : str.tostring(fib_886, "#.##"), text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 2, 4, prob_str(p886) + "\n" + ci_str(w886_lo, w886_hi), bgcolor=c886r, text_color=color.black, text_size=size.small)
+    table.cell(dash, 3, 4, conf886,      bgcolor=cc886, text_color=color.black, text_size=size.small)
+    table.cell(dash, 4, 4, str.tostring(f886.ns) + "d" + (vn_886 ? " +VN" : ""), text_color=C_WHITE, text_size=size.small)
+
+    // Extension target row
+    table.cell(dash, 0, 5, "-0.272 ext",  text_color=C_EXT, text_size=size.small)
+    table.cell(dash, 1, 5, na(fib_ext) ? "–" : str.tostring(fib_ext, "#.##"), text_color=C_WHITE, text_size=size.small)
+    table.cell(dash, 2, 5, "Price Target", text_color=C_EXT, text_size=size.small)
+    table.cell(dash, 3, 5, "Transcript ref", text_color=color.new(color.gray, 30), text_size=size.tiny)
+    table.cell(dash, 4, 5, "No prob track", text_color=color.new(color.gray, 40), text_size=size.tiny)
+
+    // Reference levels row
+    string s382 = na(fib_382) ? "–" : str.tostring(fib_382, "#.##")
+    string s786 = na(fib_786) ? "–" : str.tostring(fib_786, "#.##")
+    table.cell(dash, 0, 6, "38.2/78.6", text_color=color.new(color.gray, 30), text_size=size.tiny)
+    table.cell(dash, 1, 6, s382 + " / " + s786, text_color=color.new(color.gray, 30), text_size=size.tiny)
+    table.cell(dash, 2, 6, "Ref only", text_color=color.new(color.gray, 30), text_size=size.tiny)
+    table.cell(dash, 3, 6, "Transcript: unreliable", text_color=color.new(color.gray, 40), text_size=size.tiny)
+    table.cell(dash, 4, 6, "No prob track", text_color=color.new(color.gray, 40), text_size=size.tiny)
+
+    // Legend
+    table.cell(dash, 0, 7, "◆≥" + str.tostring(int(gold_pct)) + "% ★≥" + str.tostring(int(super_pct)) + "%", text_color=C_GOLD, text_size=size.tiny)
+    table.cell(dash, 1, 7, "VN=vol.node", text_color=color.new(C_VNP, 0), text_size=size.tiny)
+    table.cell(dash, 2, 7, "CI=Wilson 95%", text_color=color.new(color.gray, 20), text_size=size.tiny)
+    table.cell(dash, 3, 7, "t+binom tests", text_color=color.new(color.gray, 20), text_size=size.tiny)
+    table.cell(dash, 4, 7, str.tostring(roll_n) + "d rolling", text_color=color.new(color.gray, 20), text_size=size.tiny)
+
+// ─── ALERTS ──────────────────────────────────────────────────────────────────
+alertcondition(just_t50,  title="MGC 50% Fib Touched",   message="MGC: Price entered 50% Fibonacci zone.")
+alertcondition(just_t618, title="MGC 61.8% Fib Touched",  message="MGC: Price entered 61.8% Fibonacci zone.")
+alertcondition(just_t886, title="MGC 88.6% Fib Touched",  message="MGC: Price entered 88.6% deep Fibonacci zone. Final defence level.")
+
+alertcondition(bull_pin, title="MGC Bullish Fib Confirmation", message="MGC: Bullish wick rejection at Fibonacci level. Watch for long entry.")
+alertcondition(bear_pin, title="MGC Bearish Fib Confirmation", message="MGC: Bearish wick rejection at Fibonacci level. Watch for short entry.")
+
+alertcondition(is_50sg or is_618sg or is_886sg, title="MGC ★ Super-Golden Fib Zone", message="MGC: Price in super-golden Fibonacci zone (80%+ reversal probability).")
+
+alertcondition(use_vnp and (vn_50 or vn_618 or vn_886) and (at_50z or at_618z or at_886z),
+               title="MGC Fib + Volume Node Confluence",
+               message="MGC: Fibonacci level aligns with high-volume node. Strong confluence.")
+
+alertcondition((conf50 == "HIGH ★" and just_t50) or (conf618 == "HIGH ★" and just_t618) or (conf886 == "HIGH ★" and just_t886),
+               title="MGC HIGH-Confidence Fib Touch (p<0.05)",
+               message="MGC: Price touched a statistically HIGH-confidence Fibonacci level. Both t-test and binomial significant at p<0.05.")

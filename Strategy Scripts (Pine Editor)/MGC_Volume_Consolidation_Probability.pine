@@ -1,0 +1,433 @@
+//@version=6
+indicator("MGC Volume Consolidation Probability", shorttitle="MGC◆VCP", overlay=true,
+          max_lines_count=40, max_boxes_count=40, max_labels_count=40)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  MGC VOLUME CONSOLIDATION PROBABILITY  |  Pine Script v6
+//
+//  Combines consolidation zone detection with volume-direction analysis to
+//  produce a probability of bullish or bearish breakout.
+//
+//  CORE MODEL
+//  ──────────
+//  While price holds within a consolidation zone, each bar's volume is
+//  classified as bullish (close > open) or bearish (close < open).
+//  When the zone eventually breaks out, the script scores whether the
+//  dominant-volume side correctly predicted the breakout direction.
+//
+//  Over time this produces two independently tracked probabilities:
+//    P(↑ | bull volume dominated inside zone)
+//    P(↓ | bear volume dominated inside zone)
+//
+//  PREVIOUS ZONE REFERENCES
+//  ─────────────────────────
+//  Up to 20 completed zones are stored. When price revisits a completed
+//  zone range, a faded box renders showing the historical volume signature
+//  and whether it correctly predicted the outcome.
+//
+//  TIER SYSTEM (matches MGC Consolidation Detector)
+//  ──────────────────────────────────────────────────
+//  B-Tier (yellow)  — held ≥ b_min_bars bars
+//  A-Tier (orange)  — held ≥ a_min_bars bars
+//  S-Tier (purple)  — held ≥ s_min_bars bars
+//
+//  STATISTICAL ENGINE (same framework as full suite)
+//  ──────────────────────────────────────────────────
+//  Uncapped wins_all / total → binom z + t-stat + Wilson CI
+//  HIGH ★ (p<0.05 both) / MED ◆ / TREND / LOW / INSUFF
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+g1 = "① Consolidation Detection"
+rng_pts     = input.float(10.0, "Max consolidation range (pts)",    minval=0.5, step=0.5, group=g1)
+b_min_bars  = input.int(15,     "B-Tier min bars in range",         minval=3, maxval=200,  group=g1)
+a_min_bars  = input.int(30,     "A-Tier min bars in range",         minval=3, maxval=500,  group=g1)
+s_min_bars  = input.int(60,     "S-Tier min bars in range",         minval=3, maxval=1000, group=g1)
+break_bars  = input.int(3,      "Bars outside range to confirm breakout", minval=1, maxval=10, group=g1)
+
+g2 = "② Volume Analysis"
+vol_min_bars = input.int(5,     "Min bars of volume data to show split", minval=2, group=g2,
+                           tooltip="Zone must have at least this many bars before showing volume probability.")
+
+g3 = "③ Probability & Display"
+sig_thresh  = input.float(1.282, "Min binom z to show probability",  minval=0.5, maxval=2.5, step=0.1, group=g3)
+dual_diff   = input.float(10.0,  "Dual window if |all-3d| ≥ (%)",   minval=1.0, maxval=50.0, step=1.0, group=g3)
+max_hist    = input.int(20,      "Max completed zones to store",     minval=5, maxval=20, group=g3)
+show_hist   = input.bool(true,   "Show completed zone history",      group=g3)
+show_lbl    = input.bool(true,   "Probability labels on active zone",group=g3)
+
+// ─── COLORS ──────────────────────────────────────────────────────────────────
+C_BULL_DOM  = color.new(#00d4aa, 0)   // teal — bull volume dominant
+C_BEAR_DOM  = color.new(#ff4757, 0)   // red  — bear volume dominant
+C_NEUTRAL   = color.new(color.gray, 0)
+C_S_TIER    = color.new(#9B59B6, 0)   // purple — S-tier border
+C_A_TIER    = color.new(color.orange, 0)
+C_B_TIER    = color.new(color.yellow, 0)
+C_HIGH      = color.new(#2ECC71, 30)
+C_MED       = color.new(#F39C12, 40)
+C_DIM       = color.new(color.gray, 40)
+C_WHITE     = color.white
+C_DARK      = color.new(#111111, 20)
+
+// ─── STATISTICS: RUNNING COUNTERS (uncapped) ──────────────────────────────────
+// Track two independent relationships:
+//   bull_correct / bull_dom_total  = P(up | bull vol dominated)
+//   bear_correct / bear_dom_total  = P(down | bear vol dominated)
+
+var int bull_dom_total   = 0   // zones where bull vol > bear vol at breakout
+var int bull_dom_correct = 0   // ... and price broke UP
+var int bear_dom_total   = 0
+var int bear_dom_correct = 0
+
+// Running returns buffer for t-stat (capped at 20, stores normalised return)
+var array<float> bull_rets = array.new<float>(20, 0.0)
+var array<float> bear_rets = array.new<float>(20, 0.0)
+var int bull_ret_di = 0
+var int bear_ret_di = 0
+var int bull_ret_n  = 0
+var int bear_ret_n  = 0
+
+// ─── STATISTICAL HELPERS ─────────────────────────────────────────────────────
+binom_z_vcp(int wins, int total) =>
+    if total < 5
+        0.0
+    else
+        float se = math.sqrt(0.25 / float(total))
+        se > 0 ? (float(wins) / float(total) - 0.5) / se : 0.0
+
+t_stat_vcp(array<float> rets, int n) =>
+    int nu = math.min(n, 20)
+    if nu < 3
+        0.0
+    else
+        float sr = 0.0
+        float sq = 0.0
+        for i = 0 to nu - 1
+            float r = array.get(rets, i)
+            sr += r
+            sq += r * r
+        float mn   = sr / nu
+        float vari = (sq - nu * mn * mn) / math.max(1, nu - 1)
+        float sd   = math.sqrt(math.max(0.0, vari))
+        sd > 0 ? mn / (sd / math.sqrt(float(nu))) : 0.0
+
+wilson_vcp(int wins, int total) =>
+    if total < 2
+        [0.0, 100.0]
+    else
+        float z    = 1.96
+        float z2   = z * z
+        float denom = float(total) + z2
+        float ctr  = (float(wins) + z2 / 2.0) / denom
+        float marg = z * math.sqrt((float(wins) * float(total - wins) / float(total) + z2 / 4.0)) / denom
+        [math.max(0.0, ctr - marg) * 100.0, math.min(1.0, ctr + marg) * 100.0]
+
+conf_vcp(float t, float bz, int total) =>
+    if total < 5
+        "INSUFF"
+    else if t >= 1.645 and bz >= 1.645
+        "HIGH ★"
+    else if t >= 1.645 or bz >= 1.645
+        "MED ◆"
+    else if t >= 1.282 or bz >= 1.282
+        "TREND"
+    else
+        "LOW"
+
+conf_clr_vcp(string c) =>
+    c == "HIGH ★" ? C_HIGH : c == "MED ◆" ? C_MED : C_DIM
+
+// ─── ZONE STATE MACHINE ───────────────────────────────────────────────────────
+var bool  in_zone      = false
+var float zone_hi      = na
+var float zone_lo      = na
+var float zone_open    = na   // price when zone began
+var int   zone_start   = 0    // bar_index
+var int   zone_bars    = 0    // bars spent inside
+var float zone_bull_v  = 0.0  // cumulative bull volume
+var float zone_bear_v  = 0.0  // cumulative bear volume
+var int   zone_tier    = 0    // 1=B 2=A 3=S
+var int   break_count  = 0    // consecutive bars outside range
+
+// ─── COMPLETED ZONE HISTORY ──────────────────────────────────────────────────
+// Stored as parallel arrays — newest first (unshift)
+var array<float> hz_hi    = array.new<float>(0)
+var array<float> hz_lo    = array.new<float>(0)
+var array<float> hz_bvol  = array.new<float>(0)   // bull volume fraction (0-1)
+var array<int>   hz_tier  = array.new<int>(0)
+var array<int>   hz_bars  = array.new<int>(0)
+var array<int>   hz_bkdir = array.new<int>(0)      // breakout: +1=up -1=down
+var array<bool>  hz_corr  = array.new<bool>(0)     // was dominant side correct?
+var array<int>   hz_bi    = array.new<int>(0)      // bar_index of breakout
+var array<int>   hz_t     = array.new<int>(0)      // timestamp of breakout
+
+// Helper: compute fill transparency from imbalance (more imbalanced = more opaque)
+band_alpha(float imbal) =>
+    math.round(90.0 - imbal * 60.0)
+
+// ─── ZONE TRACKING ────────────────────────────────────────────────────────────
+// Determine tier from bars elapsed
+get_tier(int bars) =>
+    bars >= s_min_bars ? 3 : bars >= a_min_bars ? 2 : bars >= b_min_bars ? 1 : 0
+
+tier_bdr_clr(int t) =>
+    t == 3 ? C_S_TIER : t == 2 ? C_A_TIER : t == 1 ? C_B_TIER : C_DIM
+
+tier_str(int t) =>
+    t == 3 ? "S" : t == 2 ? "A" : t == 1 ? "B" : "–"
+
+if not in_zone
+    // Attempt to start a new zone
+    // Zone starts when recent 3 bars are all inside a rng_pts window
+    float lo3 = math.min(low,  math.min(low[1], low[2]))
+    float hi3 = math.max(high, math.max(high[1], high[2]))
+    if hi3 - lo3 <= rng_pts
+        in_zone     := true
+        zone_hi     := hi3
+        zone_lo     := lo3
+        zone_open   := close
+        zone_start  := bar_index
+        zone_bars   := 3
+        zone_bull_v := 0.0
+        zone_bear_v := 0.0
+        break_count := 0
+        zone_tier   := 0
+        // Seed with the 3 starter bars
+        for k = 0 to 2
+            float bv = volume[k]
+            if close[k] >= open[k]
+                zone_bull_v += bv
+            else
+                zone_bear_v += bv
+
+if in_zone
+    // Expand zone range to include current bar if within rng_pts of opposite extreme
+    bool inside = high <= zone_lo + rng_pts and low >= zone_hi - rng_pts
+    bool expand = not inside and (high - zone_lo <= rng_pts or zone_hi - low <= rng_pts)
+
+    if inside or expand
+        zone_hi     := math.max(zone_hi, high)
+        zone_lo     := math.min(zone_lo, low)
+        zone_bars   += 1
+        break_count := 0
+        zone_tier   := get_tier(zone_bars)
+        if close >= open
+            zone_bull_v += volume
+        else
+            zone_bear_v += volume
+    else
+        break_count += 1
+
+    // Confirm breakout after break_bars consecutive bars outside range
+    if break_count >= break_bars and zone_bars >= b_min_bars
+        // Direction of breakout
+        int bkdir = close > zone_hi ? 1 : -1
+
+        // Was dominant volume side correct?
+        bool bull_dom  = zone_bull_v >= zone_bear_v
+        bool correct   = bull_dom ? bkdir == 1 : bkdir == -1
+
+        // Update running statistics
+        float total_v = zone_bull_v + zone_bear_v
+        float norm_ret = total_v > 0 ? float(bkdir) * (math.abs(close - zone_open) / math.max(0.01, zone_hi - zone_lo)) : 0.0
+
+        if bull_dom
+            bull_dom_total   += 1
+            if correct
+                bull_dom_correct += 1
+            array.set(bull_rets, bull_ret_di, norm_ret)
+            bull_ret_di := (bull_ret_di + 1) % 20
+            bull_ret_n  := math.min(bull_ret_n + 1, 20)
+        else
+            bear_dom_total   += 1
+            if correct
+                bear_dom_correct += 1
+            array.set(bear_rets, bear_ret_di, -norm_ret)
+            bear_ret_di := (bear_ret_di + 1) % 20
+            bear_ret_n  := math.min(bear_ret_n + 1, 20)
+
+        // Store completed zone in history
+        if zone_tier >= 1
+            float bvf = total_v > 0 ? zone_bull_v / total_v : 0.5
+            array.unshift(hz_hi,    zone_hi)
+            array.unshift(hz_lo,    zone_lo)
+            array.unshift(hz_bvol,  bvf)
+            array.unshift(hz_tier,  zone_tier)
+            array.unshift(hz_bars,  zone_bars)
+            array.unshift(hz_bkdir, bkdir)
+            array.unshift(hz_corr,  correct)
+            array.unshift(hz_bi,    bar_index)
+            array.unshift(hz_t,     time)
+            if array.size(hz_hi) > max_hist
+                array.pop(hz_hi)
+                array.pop(hz_lo)
+                array.pop(hz_bvol)
+                array.pop(hz_tier)
+                array.pop(hz_bars)
+                array.pop(hz_bkdir)
+                array.pop(hz_corr)
+                array.pop(hz_bi)
+                array.pop(hz_t)
+
+        in_zone     := false
+        break_count := 0
+
+    // Also reset if range blew out entirely (trend resumed strongly)
+    if high - low > rng_pts * 2.0
+        in_zone     := false
+        break_count := 0
+
+// ─── DERIVED PROBABILITIES ────────────────────────────────────────────────────
+// Current zone volume fractions
+float cur_total_v = zone_bull_v + zone_bear_v
+float cur_bull_f  = cur_total_v > 0 ? zone_bull_v / cur_total_v : 0.5
+float cur_bear_f  = 1.0 - cur_bull_f
+bool  cur_bull_dom = cur_bull_f >= 0.5
+
+// Which probability applies to current zone?
+float active_prob = float(na)
+string active_dir = "–"
+
+if in_zone and zone_bars >= vol_min_bars
+    if cur_bull_dom and bull_dom_total >= 5
+        active_prob := float(bull_dom_correct) / float(bull_dom_total) * 100.0
+        active_dir  := "↑"
+    else if not cur_bull_dom and bear_dom_total >= 5
+        active_prob := float(bear_dom_correct) / float(bear_dom_total) * 100.0
+        active_dir  := "↓"
+
+// Binom z and confidence for both directions
+float bz_bull_p = binom_z_vcp(bull_dom_correct, bull_dom_total)
+float bz_bear_p = binom_z_vcp(bear_dom_correct, bear_dom_total)
+float t_bull_p  = t_stat_vcp(bull_rets, bull_ret_n)
+float t_bear_p  = t_stat_vcp(bear_rets, bear_ret_n)
+
+string conf_bull_p = conf_vcp(t_bull_p, bz_bull_p, bull_dom_total)
+string conf_bear_p = conf_vcp(t_bear_p, bz_bear_p, bear_dom_total)
+
+[wb_lo, wb_hi] = wilson_vcp(bull_dom_correct, bull_dom_total)
+[wbr_lo, wbr_hi] = wilson_vcp(bear_dom_correct, bear_dom_total)
+
+// Active zone's applicable confidence
+string active_conf = cur_bull_dom ? conf_bull_p : conf_bear_p
+bool   stat_ok     = (cur_bull_dom ? bz_bull_p : bz_bear_p) >= sig_thresh
+
+// ─── ACTIVE ZONE BOX ──────────────────────────────────────────────────────────
+// Color driven by volume balance:
+//   Pure bull dominant → C_BULL_DOM
+//   Pure bear dominant → C_BEAR_DOM
+//   Mixed             → interpolated toward gray
+// Intensity scales with imbalance: 50/50 = very faint, 90/10 = vivid
+
+var box zone_bx  = na
+var label zone_lb = na
+
+if in_zone and zone_bars >= b_min_bars
+    // Compute fill color from volume balance
+    float imbal = math.abs(cur_bull_f - 0.5) * 2.0        // 0.0 (neutral) to 1.0 (pure)
+    int   fill_a = math.round(band_alpha(imbal))
+    color fill_c = cur_bull_dom ? color.new(C_BULL_DOM, fill_a) : color.new(C_BEAR_DOM, fill_a)
+    color bdr_c  = tier_bdr_clr(zone_tier)
+
+    int bdr_w = zone_tier == 3 ? 3 : zone_tier == 2 ? 2 : 1
+    if na(zone_bx)
+        zone_bx := box.new(zone_start, zone_hi, bar_index + 50, zone_lo,
+                            border_color=bdr_c, bgcolor=fill_c, border_width=bdr_w)
+    else
+        box.set_right(zone_bx,         bar_index + 50)
+        box.set_top(zone_bx,           zone_hi)
+        box.set_bottom(zone_bx,        zone_lo)
+        box.set_bgcolor(zone_bx,       fill_c)
+        box.set_border_color(zone_bx,  bdr_c)
+        box.set_border_width(zone_bx,  bdr_w)
+
+else
+    if not na(zone_bx)
+        box.delete(zone_bx)
+        zone_bx := na
+
+// ─── ACTIVE ZONE LABEL — minimal ─────────────────────────────────────────────
+// Format: S▲73%★  or  B▼58%?
+//   Tier letter + direction arrow + probability% + confidence glyph
+if barstate.islast and show_lbl and in_zone and zone_tier >= 1 and zone_bars >= vol_min_bars
+    if not na(zone_lb)
+        label.delete(zone_lb)
+
+    string tier_s  = tier_str(zone_tier)
+    string dir_s   = cur_bull_dom ? "▲" : "▼"
+    string prob_s  = na(active_prob) ? "…" : str.tostring(math.round(active_prob)) + "%"
+    string conf_g  = active_conf == "HIGH ★" ? "★" : active_conf == "MED ◆" ? "◆" : active_conf == "TREND" ? "~" : "?"
+    string lbl_txt = tier_s + dir_s + prob_s + conf_g
+
+    color lbl_c  = cur_bull_dom ? color.new(C_BULL_DOM, 15) : color.new(C_BEAR_DOM, 15)
+    color ltxt_c = cur_bull_dom ? color.black : C_WHITE
+
+    // Anchor to left edge of zone so label always sits inside the visible box
+    zone_lb := label.new(zone_start + 1, zone_hi,
+                          lbl_txt,
+                          style=label.style_label_lower_right,
+                          color=lbl_c, textcolor=ltxt_c, size=size.normal)
+
+// ─── COMPLETED ZONE HISTORY BOXES ────────────────────────────────────────────
+var array<box>   hist_bxs  = array.new<box>(0)
+var array<label> hist_lbs  = array.new<label>(0)
+
+if barstate.islast and show_hist
+    // Delete previous renders — guard against empty array (0 to -1 still runs in Pine v6)
+    if array.size(hist_bxs) > 0
+        for i = 0 to array.size(hist_bxs) - 1
+            box.delete(array.get(hist_bxs, i))
+    if array.size(hist_lbs) > 0
+        for i = 0 to array.size(hist_lbs) - 1
+            label.delete(array.get(hist_lbs, i))
+    array.clear(hist_bxs)
+    array.clear(hist_lbs)
+
+    int lft = chart.left_visible_bar_time
+    int rgt = chart.right_visible_bar_time
+    int n   = array.size(hz_t)
+
+    for i = 0 to n - 1
+        int evt = array.get(hz_t, i)
+        if evt >= lft and evt <= rgt
+            float hi   = array.get(hz_hi,    i)
+            float lo   = array.get(hz_lo,    i)
+            float bvf  = array.get(hz_bvol,  i)   // bull vol fraction
+            int   tier = array.get(hz_tier,  i)
+            int   bkd  = array.get(hz_bkdir, i)
+            bool  corr = array.get(hz_corr,  i)
+            int   bi   = array.get(hz_bi,    i)
+
+            bool  was_bull_dom = bvf >= 0.5
+            float imbal  = math.abs(bvf - 0.5) * 2.0
+            int   fill_t = math.round(85.0 - imbal * 30.0)
+            color fill_c = was_bull_dom ? color.new(C_BULL_DOM, fill_t) : color.new(C_BEAR_DOM, fill_t)
+            color bdr_c  = corr ? color.new(#2ECC71, 30) : color.new(#E74C3C, 30)
+
+            int h_bdr_w = tier == 3 ? 2 : 1
+            box bx = box.new(bi - array.get(hz_bars, i), hi, bi + 20, lo,
+                              border_color=bdr_c, bgcolor=fill_c, border_width=h_bdr_w,
+                              border_style=line.style_dashed)
+            array.push(hist_bxs, bx)
+
+            string hist_glph = corr ? "✓" : "✗"
+            label lb = label.new(bi - array.get(hz_bars, i) + 1, hi,
+                                  tier_str(tier) + hist_glph,
+                                  style=label.style_label_lower_right,
+                                  color=color.new(C_DARK, 60),
+                                  textcolor=corr ? color.new(#2ECC71, 0) : color.new(#E74C3C, 0),
+                                  size=size.small)
+            array.push(hist_lbs, lb)
+
+// ─── ALERTS ──────────────────────────────────────────────────────────────────
+alertcondition(in_zone and zone_tier == 3 and cur_bull_dom and stat_ok and not na(active_prob) and active_prob >= 60.0,
+               title  ="MGC VCP — S-Tier Bull Volume ↑ Probable",
+               message="MGC: S-Tier consolidation zone. Bull volume dominant. Upward breakout ≥60% probable.")
+
+alertcondition(in_zone and zone_tier == 3 and not cur_bull_dom and stat_ok and not na(active_prob) and active_prob >= 60.0,
+               title  ="MGC VCP — S-Tier Bear Volume ↓ Probable",
+               message="MGC: S-Tier consolidation zone. Bear volume dominant. Downward breakout ≥60% probable.")
+
+alertcondition(in_zone and zone_tier >= 2 and stat_ok and not na(active_prob),
+               title  ="MGC VCP — A/S-Tier Significant Zone Active",
+               message="MGC: A or S-Tier consolidation with statistically significant volume direction signal.")

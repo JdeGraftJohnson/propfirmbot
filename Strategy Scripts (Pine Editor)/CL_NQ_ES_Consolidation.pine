@@ -1,0 +1,933 @@
+//@version=6
+indicator("CL / NQ / ES / SI Consolidation", shorttitle="MACRO◆CONSOL", overlay=false,
+          max_boxes_count=60, max_labels_count=60, max_lines_count=10)
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  CL / NQ / ES CONSOLIDATION DETECTOR  |  Pine Script v6
+//  Add to MGC chart as second indicator — renders in separate pane.
+//
+//  Price scale solved via % ranges: 1% of NQ≈180pt, ES≈55pt, CL≈0.65pt.
+//  All three normalised to 0–100 pane scale in three horizontal bands.
+//    CL : 66–100 (blue)   NQ : 33–66 (teal)   ES : 0–33 (gold)
+//
+//  Tiers: B (yellow ≥b_min bars) / A (orange ≥a_min) / S (purple ≥s_min)
+//  Border width: B=1px  A=2px  S=3px
+// ══════════════════════════════════════════════════════════════════════════════
+
+// ─── INPUTS ──────────────────────────────────────────────────────────────────
+g1 = "① Symbols"
+cl_sym = input.symbol("NYMEX:CL1!",    "Crude Oil (CL)", group=g1)
+nq_sym = input.symbol("CME_MINI:NQ1!", "Nasdaq (NQ)",    group=g1)
+es_sym = input.symbol("CME_MINI:ES1!", "S&P 500 (ES)",   group=g1)
+si_sym = input.symbol("COMEX:SI1!",     "Silver (SI)",     group=g1)
+
+g2 = "② % Range Thresholds (CL / NQ / ES)"
+pct_1 = input.float(1.0, "Narrow (%)", minval=0.1, maxval=10.0, step=0.1, group=g2)
+pct_2 = input.float(1.5, "Medium (%)", minval=0.1, maxval=10.0, step=0.1, group=g2)
+pct_3 = input.float(2.0, "Wide   (%)", minval=0.1, maxval=10.0, step=0.1, group=g2)
+
+g2b = "② Silver (SI) % Range Thresholds"
+si_pct_1 = input.float(2.00, "SI Narrow (%)", minval=0.1, maxval=10.0, step=0.05, group=g2b)
+si_pct_2 = input.float(2.40, "SI Medium (%)", minval=0.1, maxval=10.0, step=0.05, group=g2b)
+si_pct_3 = input.float(2.75, "SI Wide   (%)", minval=0.1, maxval=10.0, step=0.05, group=g2b)
+
+g3 = "③ Tier Promotion (bars)"
+b_min = input.int(15, "B-Tier min bars", minval=3,  group=g3)
+a_min = input.int(30, "A-Tier min bars", minval=5,  group=g3)
+s_min = input.int(60, "S-Tier min bars", minval=10, group=g3)
+
+g4 = "④ Display"
+show_ema   = input.bool(true, "Show EMA trend badges + cross markers", group=g4)
+show_cl    = input.bool(true, "Show CL zones",     group=g4)
+show_nq    = input.bool(true, "Show NQ zones",     group=g4)
+show_es    = input.bool(true, "Show ES zones",     group=g4)
+show_si    = input.bool(true, "Show SI zones",     group=g4)
+show_lines = input.bool(true, "Show price lines",  group=g4)
+show_lbl   = input.bool(true, "Show tier labels",  group=g4)
+ext_bars   = input.int(20,    "Zone extend after breakout (bars)", minval=1, maxval=200, group=g4)
+
+// ─── COLORS ──────────────────────────────────────────────────────────────────
+C_S    = color.new(#9B59B6,  5)
+C_A    = color.new(color.orange, 15)
+C_B    = color.new(color.yellow, 20)
+C_CL   = color.new(#4FC3F7, 0)
+C_NQ   = color.new(#00d4aa, 0)
+C_ES   = color.new(#FFD700, 0)
+C_SI   = color.new(#C0C0C0, 0)   // silver
+C_WHITE = color.white
+C_DARK  = color.new(#111111, 20)
+
+// ─── FETCH DATA ───────────────────────────────────────────────────────────────
+cl_c = request.security(cl_sym, timeframe.period, close, lookahead=barmerge.lookahead_off)
+cl_h = request.security(cl_sym, timeframe.period, high,  lookahead=barmerge.lookahead_off)
+cl_l = request.security(cl_sym, timeframe.period, low,   lookahead=barmerge.lookahead_off)
+nq_c = request.security(nq_sym, timeframe.period, close, lookahead=barmerge.lookahead_off)
+nq_h = request.security(nq_sym, timeframe.period, high,  lookahead=barmerge.lookahead_off)
+nq_l = request.security(nq_sym, timeframe.period, low,   lookahead=barmerge.lookahead_off)
+es_c = request.security(es_sym, timeframe.period, close, lookahead=barmerge.lookahead_off)
+es_h = request.security(es_sym, timeframe.period, high,  lookahead=barmerge.lookahead_off)
+es_l = request.security(es_sym, timeframe.period, low,   lookahead=barmerge.lookahead_off)
+si_c = request.security(si_sym, timeframe.period, close, lookahead=barmerge.lookahead_off)
+si_h = request.security(si_sym, timeframe.period, high,  lookahead=barmerge.lookahead_off)
+si_l = request.security(si_sym, timeframe.period, low,   lookahead=barmerge.lookahead_off)
+
+
+// ─── EMA CALCULATIONS ────────────────────────────────────────────────────────
+cl_e9  = ta.ema(cl_c, 9)
+cl_e21 = ta.ema(cl_c, 21)
+cl_e50 = ta.ema(cl_c, 50)
+nq_e9  = ta.ema(nq_c, 9)
+nq_e21 = ta.ema(nq_c, 21)
+nq_e50 = ta.ema(nq_c, 50)
+es_e9  = ta.ema(es_c, 9)
+es_e21 = ta.ema(es_c, 21)
+es_e50 = ta.ema(es_c, 50)
+si_e9  = ta.ema(si_c, 9)
+si_e21 = ta.ema(si_c, 21)
+si_e50 = ta.ema(si_c, 50)
+
+// Trend state: full bull = 9>21>50, full bear = 9<21<50, mixed = partial
+ema_trend(float e9, float e21, float e50) =>
+    e9 > e21 and e21 > e50 ? 2 : e9 < e21 and e21 < e50 ? -2 : e9 > e21 ? 1 : -1
+
+int cl_trend = ema_trend(cl_e9, cl_e21, cl_e50)
+int nq_trend = ema_trend(nq_e9, nq_e21, nq_e50)
+int es_trend = ema_trend(es_e9, es_e21, es_e50)
+int si_trend = ema_trend(si_e9, si_e21, si_e50)
+
+// Cross detection (9/21 — most actionable cross)
+bool cl_bull_x = ta.crossover(cl_e9,  cl_e21)
+bool cl_bear_x = ta.crossunder(cl_e9, cl_e21)
+bool nq_bull_x = ta.crossover(nq_e9,  nq_e21)
+bool nq_bear_x = ta.crossunder(nq_e9, nq_e21)
+bool es_bull_x = ta.crossover(es_e9,  es_e21)
+bool es_bear_x = ta.crossunder(es_e9, es_e21)
+bool si_bull_x = ta.crossover(si_e9,  si_e21)
+bool si_bear_x = ta.crossunder(si_e9, si_e21)
+
+// 21/50 cross (trend confirmation)
+bool cl_bull_x50 = ta.crossover(cl_e21,  cl_e50)
+bool cl_bear_x50 = ta.crossunder(cl_e21, cl_e50)
+bool nq_bull_x50 = ta.crossover(nq_e21,  nq_e50)
+bool nq_bear_x50 = ta.crossunder(nq_e21, nq_e50)
+bool es_bull_x50 = ta.crossover(es_e21,  es_e50)
+bool es_bear_x50 = ta.crossunder(es_e21, es_e50)
+bool si_bull_x50 = ta.crossover(si_e21,  si_e50)
+bool si_bear_x50 = ta.crossunder(si_e21, si_e50)
+
+trend_str(int t) =>
+    t ==  2 ? "▲ 9>21>50" : t ==  1 ? "△ 9>21" : t == -1 ? "▽ 9<21" : "▼ 9<21<50"
+
+trend_clr(int t) =>
+    t ==  2 ? color.new(#00d4aa, 0) : t ==  1 ? color.new(#00d4aa, 40) : t == -1 ? color.new(#ff4757, 40) : color.new(#ff4757, 0)
+
+// ─── NORMALISATION ────────────────────────────────────────────────────────────
+NORM_LB = 100
+cl_rhi = ta.highest(cl_h, NORM_LB)
+cl_rlo = ta.lowest(cl_l,  NORM_LB)
+nq_rhi = ta.highest(nq_h, NORM_LB)
+nq_rlo = ta.lowest(nq_l,  NORM_LB)
+es_rhi = ta.highest(es_h, NORM_LB)
+es_rlo = ta.lowest(es_l,  NORM_LB)
+si_rhi = ta.highest(si_h, NORM_LB)
+si_rlo = ta.lowest(si_l,  NORM_LB)
+
+norm(float p, float rhi, float rlo, float blo, float bhi) =>
+    float rng = rhi - rlo
+    rng <= 0 or na(p) ? (blo + bhi) / 2.0 : blo + (p - rlo) / rng * (bhi - blo)
+
+cl_n = norm(cl_c, cl_rhi, cl_rlo, 75.0, 100.0)
+nq_n = norm(nq_c, nq_rhi, nq_rlo, 50.0,  75.0)
+es_n = norm(es_c, es_rhi, es_rlo, 25.0,  50.0)
+si_n = norm(si_c, si_rhi, si_rlo,  0.0,  25.0)
+
+// ─── HELPERS ─────────────────────────────────────────────────────────────────
+get_tier(int bars) =>
+    bars >= s_min ? 3 : bars >= a_min ? 2 : bars >= b_min ? 1 : 0
+
+tier_str(int t) =>
+    t == 3 ? "S" : t == 2 ? "A" : "B"
+
+tier_bdr(int t) =>
+    t == 3 ? C_S : t == 2 ? C_A : C_B
+
+tier_bdr_w(int t) =>
+    t == 3 ? 3 : t == 2 ? 2 : 1
+
+tier_fill(color c, int t) =>
+    t == 3 ? color.new(c, 70) : t == 2 ? color.new(c, 80) : color.new(c, 90)
+
+// ─── ZONE TRACKER FUNCTION ────────────────────────────────────────────────────
+track(bool show, float pct, string inst_name,
+      float ic, float ih, float il,
+      float irhi, float irlo,
+      float blo, float bhi, color icol,
+      bool in_z, float zh, float zl, int zb, int zt, int zs,
+      box bx, label lb) =>
+    bool  n_in  = in_z
+    float n_hi  = zh
+    float n_lo  = zl
+    int   n_b   = zb
+    int   n_t   = zt
+    int   n_s   = zs
+    box   n_bx  = bx
+    label n_lb  = lb
+    bool  prom  = false
+    if na(ic) or not show
+        [n_in, n_hi, n_lo, n_b, n_t, n_s, n_bx, n_lb, prom]
+    else
+        if not in_z
+            float lo3 = math.min(il, math.min(il[1], il[2]))
+            float hi3 = math.max(ih, math.max(ih[1], ih[2]))
+            float r3  = math.max(0.01, (hi3 + lo3) / 2.0) * pct / 100.0
+            if hi3 - lo3 <= r3
+                n_in := true
+                n_hi := hi3
+                n_lo := lo3
+                n_b  := 3
+                n_t  := 0
+                n_s  := bar_index
+                if not na(n_bx)
+                    box.delete(n_bx)
+                    n_bx := na
+                if not na(n_lb)
+                    label.delete(n_lb)
+                    n_lb := na
+        else
+            float rp   = math.max(0.01, (n_hi + n_lo) / 2.0) * pct / 100.0
+            bool  ins  = ih <= n_lo + rp and il >= n_hi - rp
+            if ins
+                n_hi := math.max(n_hi, ih)
+                n_lo := math.min(n_lo, il)
+                n_b  += 1
+                int prev = n_t
+                n_t  := get_tier(n_b)
+                if n_t > prev
+                    prom := true
+                float nb_hi = norm(n_hi, irhi, irlo, blo, bhi)
+                float nb_lo = norm(n_lo, irhi, irlo, blo, bhi)
+                float bt    = math.max(nb_hi, nb_lo)
+                float bb    = math.min(nb_hi, nb_lo)
+                color fc    = tier_fill(icol, n_t)
+                color bc    = tier_bdr(n_t)
+                int   bw    = tier_bdr_w(n_t)
+                if na(n_bx)
+                    n_bx := box.new(n_s, bt, bar_index + 3, bb,
+                                     border_color=bc, bgcolor=fc, border_width=bw)
+                else
+                    box.set_right(n_bx,        bar_index + 3)
+                    box.set_top(n_bx,          bt)
+                    box.set_bottom(n_bx,       bb)
+                    box.set_border_color(n_bx, bc)
+                    box.set_bgcolor(n_bx,      fc)
+                    box.set_border_width(n_bx, bw)
+                if show_lbl and n_t >= 1
+                    string lt = inst_name + " " + tier_str(n_t) + " " + str.tostring(pct, "#.##") + "%"
+                    if na(n_lb)
+                        n_lb := label.new(n_s + 1, bt, lt,
+                                           style=label.style_label_lower_right,
+                                           color=tier_bdr(n_t),
+                                           textcolor=C_WHITE, size=size.small)
+                    else
+                        label.set_text(n_lb,  lt)
+                        label.set_color(n_lb, tier_bdr(n_t))
+                        label.set_y(n_lb,     bt)
+            else
+                if not na(n_bx) and n_t >= 1
+                    box.set_right(n_bx, bar_index + ext_bars)
+                n_in := false
+                n_b  := 0
+                n_t  := 0
+        [n_in, n_hi, n_lo, n_b, n_t, n_s, n_bx, n_lb, prom]
+
+// ─── INSTANCE VARIABLES ───────────────────────────────────────────────────────
+var bool  cl1_in = false
+var float cl1_hi = na
+var float cl1_lo = na
+var int   cl1_b  = 0
+var int   cl1_t  = 0
+var int   cl1_s  = 0
+var box   cl1_bx = na
+var label cl1_lb = na
+var bool  cl2_in = false
+var float cl2_hi = na
+var float cl2_lo = na
+var int   cl2_b  = 0
+var int   cl2_t  = 0
+var int   cl2_s  = 0
+var box   cl2_bx = na
+var label cl2_lb = na
+var bool  cl3_in = false
+var float cl3_hi = na
+var float cl3_lo = na
+var int   cl3_b  = 0
+var int   cl3_t  = 0
+var int   cl3_s  = 0
+var box   cl3_bx = na
+var label cl3_lb = na
+var bool  nq1_in = false
+var float nq1_hi = na
+var float nq1_lo = na
+var int   nq1_b  = 0
+var int   nq1_t  = 0
+var int   nq1_s  = 0
+var box   nq1_bx = na
+var label nq1_lb = na
+var bool  nq2_in = false
+var float nq2_hi = na
+var float nq2_lo = na
+var int   nq2_b  = 0
+var int   nq2_t  = 0
+var int   nq2_s  = 0
+var box   nq2_bx = na
+var label nq2_lb = na
+var bool  nq3_in = false
+var float nq3_hi = na
+var float nq3_lo = na
+var int   nq3_b  = 0
+var int   nq3_t  = 0
+var int   nq3_s  = 0
+var box   nq3_bx = na
+var label nq3_lb = na
+var bool  es1_in = false
+var float es1_hi = na
+var float es1_lo = na
+var int   es1_b  = 0
+var int   es1_t  = 0
+var int   es1_s  = 0
+var box   es1_bx = na
+var label es1_lb = na
+var bool  es2_in = false
+var float es2_hi = na
+var float es2_lo = na
+var int   es2_b  = 0
+var int   es2_t  = 0
+var int   es2_s  = 0
+var box   es2_bx = na
+var label es2_lb = na
+var bool  es3_in = false
+var float es3_hi = na
+var float es3_lo = na
+var int   es3_b  = 0
+var int   es3_t  = 0
+var int   es3_s  = 0
+var box   es3_bx = na
+var label es3_lb = na
+
+var bool  si1_in = false
+var float si1_hi = na
+var float si1_lo = na
+var int   si1_b  = 0
+var int   si1_t  = 0
+var int   si1_s  = 0
+var box   si1_bx = na
+var label si1_lb = na
+var bool  si2_in = false
+var float si2_hi = na
+var float si2_lo = na
+var int   si2_b  = 0
+var int   si2_t  = 0
+var int   si2_s  = 0
+var box   si2_bx = na
+var label si2_lb = na
+var bool  si3_in = false
+var float si3_hi = na
+var float si3_lo = na
+var int   si3_b  = 0
+var int   si3_t  = 0
+var int   si3_s  = 0
+var box   si3_bx = na
+var label si3_lb = na
+
+// ─── HISTORY ARRAYS (completed zones, per instrument) ────────────────────────
+// Stores raw price hi/lo (not normalised — normalise at render time).
+// Each instrument has one pool of up to 30 completed zones across all thresholds.
+// Dynamic rendering on barstate.islast shows 3 most recent in visible window.
+
+var array<int>   cl_hz_bs  = array.new<int>(0)    // bar_index start
+var array<int>   cl_hz_be  = array.new<int>(0)    // bar_index end
+var array<float> cl_hz_hi  = array.new<float>(0)
+var array<float> cl_hz_lo  = array.new<float>(0)
+var array<int>   cl_hz_t   = array.new<int>(0)    // tier
+var array<float> cl_hz_pct = array.new<float>(0)  // % threshold used
+var array<int>   cl_hz_ts  = array.new<int>(0)    // timestamp
+
+var array<int>   nq_hz_bs  = array.new<int>(0)
+var array<int>   nq_hz_be  = array.new<int>(0)
+var array<float> nq_hz_hi  = array.new<float>(0)
+var array<float> nq_hz_lo  = array.new<float>(0)
+var array<int>   nq_hz_t   = array.new<int>(0)
+var array<float> nq_hz_pct = array.new<float>(0)
+var array<int>   nq_hz_ts  = array.new<int>(0)
+
+var array<int>   es_hz_bs  = array.new<int>(0)
+var array<int>   es_hz_be  = array.new<int>(0)
+var array<float> es_hz_hi  = array.new<float>(0)
+var array<float> es_hz_lo  = array.new<float>(0)
+var array<int>   es_hz_t   = array.new<int>(0)
+var array<float> es_hz_pct = array.new<float>(0)
+var array<int>   es_hz_ts  = array.new<int>(0)
+
+var array<int>   si_hz_bs  = array.new<int>(0)
+var array<int>   si_hz_be  = array.new<int>(0)
+var array<float> si_hz_hi  = array.new<float>(0)
+var array<float> si_hz_lo  = array.new<float>(0)
+var array<int>   si_hz_t   = array.new<int>(0)
+var array<float> si_hz_pct = array.new<float>(0)
+var array<int>   si_hz_ts  = array.new<int>(0)
+
+// Dynamic render boxes/labels (3 per instrument = 12 total)
+var array<box>   cl_hbxs = array.new<box>(0)
+var array<box>   nq_hbxs = array.new<box>(0)
+var array<box>   es_hbxs = array.new<box>(0)
+var array<box>   si_hbxs = array.new<box>(0)
+var array<label> cl_hlbs = array.new<label>(0)
+var array<label> nq_hlbs = array.new<label>(0)
+var array<label> es_hlbs = array.new<label>(0)
+var array<label> si_hlbs = array.new<label>(0)
+
+// ─── RUN TRACKERS ─────────────────────────────────────────────────────────────
+// Unique temp names per call (CE10095). History pushed on breakout detection.
+
+_prev_cl1_in = cl1_in
+_prev_cl1_t  = cl1_t
+_prev_cl1_hi = cl1_hi
+_prev_cl1_lo = cl1_lo
+[_r1_in,_r1_hi,_r1_lo,_r1_b,_r1_t,_r1_s,_r1_bx,_r1_lb,_r1_p] = track(show_cl, pct_1,    "CL", cl_c, cl_h, cl_l, cl_rhi, cl_rlo, 75.0, 100.0, C_CL, cl1_in, cl1_hi, cl1_lo, cl1_b, cl1_t, cl1_s, cl1_bx, cl1_lb)
+cl1_in := _r1_in
+cl1_hi := _r1_hi
+cl1_lo := _r1_lo
+cl1_b  := _r1_b
+cl1_t  := _r1_t
+cl1_s  := _r1_s
+cl1_bx := _r1_bx
+cl1_lb := _r1_lb
+if _prev_cl1_in and not cl1_in and _prev_cl1_t >= 1
+    array.unshift(cl_hz_bs,  cl1_s)
+    array.unshift(cl_hz_be,  bar_index)
+    array.unshift(cl_hz_hi,  _prev_cl1_hi)
+    array.unshift(cl_hz_lo,  _prev_cl1_lo)
+    array.unshift(cl_hz_t,   _prev_cl1_t)
+    array.unshift(cl_hz_pct, pct_1)
+    array.unshift(cl_hz_ts,  time)
+    if array.size(cl_hz_bs) > 30
+        array.pop(cl_hz_bs)
+        array.pop(cl_hz_be)
+        array.pop(cl_hz_hi)
+        array.pop(cl_hz_lo)
+        array.pop(cl_hz_t)
+        array.pop(cl_hz_pct)
+        array.pop(cl_hz_ts)
+
+_prev_cl2_in = cl2_in
+_prev_cl2_t  = cl2_t
+_prev_cl2_hi = cl2_hi
+_prev_cl2_lo = cl2_lo
+[_r2_in,_r2_hi,_r2_lo,_r2_b,_r2_t,_r2_s,_r2_bx,_r2_lb,_r2_p] = track(show_cl, pct_2,    "CL", cl_c, cl_h, cl_l, cl_rhi, cl_rlo, 75.0, 100.0, C_CL, cl2_in, cl2_hi, cl2_lo, cl2_b, cl2_t, cl2_s, cl2_bx, cl2_lb)
+cl2_in := _r2_in
+cl2_hi := _r2_hi
+cl2_lo := _r2_lo
+cl2_b  := _r2_b
+cl2_t  := _r2_t
+cl2_s  := _r2_s
+cl2_bx := _r2_bx
+cl2_lb := _r2_lb
+if _prev_cl2_in and not cl2_in and _prev_cl2_t >= 1
+    array.unshift(cl_hz_bs,  cl2_s)
+    array.unshift(cl_hz_be,  bar_index)
+    array.unshift(cl_hz_hi,  _prev_cl2_hi)
+    array.unshift(cl_hz_lo,  _prev_cl2_lo)
+    array.unshift(cl_hz_t,   _prev_cl2_t)
+    array.unshift(cl_hz_pct, pct_2)
+    array.unshift(cl_hz_ts,  time)
+    if array.size(cl_hz_bs) > 30
+        array.pop(cl_hz_bs)
+        array.pop(cl_hz_be)
+        array.pop(cl_hz_hi)
+        array.pop(cl_hz_lo)
+        array.pop(cl_hz_t)
+        array.pop(cl_hz_pct)
+        array.pop(cl_hz_ts)
+
+_prev_cl3_in = cl3_in
+_prev_cl3_t  = cl3_t
+_prev_cl3_hi = cl3_hi
+_prev_cl3_lo = cl3_lo
+[_r3_in,_r3_hi,_r3_lo,_r3_b,_r3_t,_r3_s,_r3_bx,_r3_lb,_r3_p] = track(show_cl, pct_3,    "CL", cl_c, cl_h, cl_l, cl_rhi, cl_rlo, 75.0, 100.0, C_CL, cl3_in, cl3_hi, cl3_lo, cl3_b, cl3_t, cl3_s, cl3_bx, cl3_lb)
+cl3_in := _r3_in
+cl3_hi := _r3_hi
+cl3_lo := _r3_lo
+cl3_b  := _r3_b
+cl3_t  := _r3_t
+cl3_s  := _r3_s
+cl3_bx := _r3_bx
+cl3_lb := _r3_lb
+if _prev_cl3_in and not cl3_in and _prev_cl3_t >= 1
+    array.unshift(cl_hz_bs,  cl3_s)
+    array.unshift(cl_hz_be,  bar_index)
+    array.unshift(cl_hz_hi,  _prev_cl3_hi)
+    array.unshift(cl_hz_lo,  _prev_cl3_lo)
+    array.unshift(cl_hz_t,   _prev_cl3_t)
+    array.unshift(cl_hz_pct, pct_3)
+    array.unshift(cl_hz_ts,  time)
+    if array.size(cl_hz_bs) > 30
+        array.pop(cl_hz_bs)
+        array.pop(cl_hz_be)
+        array.pop(cl_hz_hi)
+        array.pop(cl_hz_lo)
+        array.pop(cl_hz_t)
+        array.pop(cl_hz_pct)
+        array.pop(cl_hz_ts)
+
+_prev_nq1_in = nq1_in
+_prev_nq1_t  = nq1_t
+_prev_nq1_hi = nq1_hi
+_prev_nq1_lo = nq1_lo
+[_r4_in,_r4_hi,_r4_lo,_r4_b,_r4_t,_r4_s,_r4_bx,_r4_lb,_r4_p] = track(show_nq, pct_1,    "NQ", nq_c, nq_h, nq_l, nq_rhi, nq_rlo, 50.0, 75.0, C_NQ, nq1_in, nq1_hi, nq1_lo, nq1_b, nq1_t, nq1_s, nq1_bx, nq1_lb)
+nq1_in := _r4_in
+nq1_hi := _r4_hi
+nq1_lo := _r4_lo
+nq1_b  := _r4_b
+nq1_t  := _r4_t
+nq1_s  := _r4_s
+nq1_bx := _r4_bx
+nq1_lb := _r4_lb
+if _prev_nq1_in and not nq1_in and _prev_nq1_t >= 1
+    array.unshift(nq_hz_bs,  nq1_s)
+    array.unshift(nq_hz_be,  bar_index)
+    array.unshift(nq_hz_hi,  _prev_nq1_hi)
+    array.unshift(nq_hz_lo,  _prev_nq1_lo)
+    array.unshift(nq_hz_t,   _prev_nq1_t)
+    array.unshift(nq_hz_pct, pct_1)
+    array.unshift(nq_hz_ts,  time)
+    if array.size(nq_hz_bs) > 30
+        array.pop(nq_hz_bs)
+        array.pop(nq_hz_be)
+        array.pop(nq_hz_hi)
+        array.pop(nq_hz_lo)
+        array.pop(nq_hz_t)
+        array.pop(nq_hz_pct)
+        array.pop(nq_hz_ts)
+
+_prev_nq2_in = nq2_in
+_prev_nq2_t  = nq2_t
+_prev_nq2_hi = nq2_hi
+_prev_nq2_lo = nq2_lo
+[_r5_in,_r5_hi,_r5_lo,_r5_b,_r5_t,_r5_s,_r5_bx,_r5_lb,_r5_p] = track(show_nq, pct_2,    "NQ", nq_c, nq_h, nq_l, nq_rhi, nq_rlo, 50.0, 75.0, C_NQ, nq2_in, nq2_hi, nq2_lo, nq2_b, nq2_t, nq2_s, nq2_bx, nq2_lb)
+nq2_in := _r5_in
+nq2_hi := _r5_hi
+nq2_lo := _r5_lo
+nq2_b  := _r5_b
+nq2_t  := _r5_t
+nq2_s  := _r5_s
+nq2_bx := _r5_bx
+nq2_lb := _r5_lb
+if _prev_nq2_in and not nq2_in and _prev_nq2_t >= 1
+    array.unshift(nq_hz_bs,  nq2_s)
+    array.unshift(nq_hz_be,  bar_index)
+    array.unshift(nq_hz_hi,  _prev_nq2_hi)
+    array.unshift(nq_hz_lo,  _prev_nq2_lo)
+    array.unshift(nq_hz_t,   _prev_nq2_t)
+    array.unshift(nq_hz_pct, pct_2)
+    array.unshift(nq_hz_ts,  time)
+    if array.size(nq_hz_bs) > 30
+        array.pop(nq_hz_bs)
+        array.pop(nq_hz_be)
+        array.pop(nq_hz_hi)
+        array.pop(nq_hz_lo)
+        array.pop(nq_hz_t)
+        array.pop(nq_hz_pct)
+        array.pop(nq_hz_ts)
+
+_prev_nq3_in = nq3_in
+_prev_nq3_t  = nq3_t
+_prev_nq3_hi = nq3_hi
+_prev_nq3_lo = nq3_lo
+[_r6_in,_r6_hi,_r6_lo,_r6_b,_r6_t,_r6_s,_r6_bx,_r6_lb,_r6_p] = track(show_nq, pct_3,    "NQ", nq_c, nq_h, nq_l, nq_rhi, nq_rlo, 50.0, 75.0, C_NQ, nq3_in, nq3_hi, nq3_lo, nq3_b, nq3_t, nq3_s, nq3_bx, nq3_lb)
+nq3_in := _r6_in
+nq3_hi := _r6_hi
+nq3_lo := _r6_lo
+nq3_b  := _r6_b
+nq3_t  := _r6_t
+nq3_s  := _r6_s
+nq3_bx := _r6_bx
+nq3_lb := _r6_lb
+if _prev_nq3_in and not nq3_in and _prev_nq3_t >= 1
+    array.unshift(nq_hz_bs,  nq3_s)
+    array.unshift(nq_hz_be,  bar_index)
+    array.unshift(nq_hz_hi,  _prev_nq3_hi)
+    array.unshift(nq_hz_lo,  _prev_nq3_lo)
+    array.unshift(nq_hz_t,   _prev_nq3_t)
+    array.unshift(nq_hz_pct, pct_3)
+    array.unshift(nq_hz_ts,  time)
+    if array.size(nq_hz_bs) > 30
+        array.pop(nq_hz_bs)
+        array.pop(nq_hz_be)
+        array.pop(nq_hz_hi)
+        array.pop(nq_hz_lo)
+        array.pop(nq_hz_t)
+        array.pop(nq_hz_pct)
+        array.pop(nq_hz_ts)
+
+_prev_es1_in = es1_in
+_prev_es1_t  = es1_t
+_prev_es1_hi = es1_hi
+_prev_es1_lo = es1_lo
+[_r7_in,_r7_hi,_r7_lo,_r7_b,_r7_t,_r7_s,_r7_bx,_r7_lb,_r7_p] = track(show_es, pct_1,    "ES", es_c, es_h, es_l, es_rhi, es_rlo, 25.0, 50.0, C_ES, es1_in, es1_hi, es1_lo, es1_b, es1_t, es1_s, es1_bx, es1_lb)
+es1_in := _r7_in
+es1_hi := _r7_hi
+es1_lo := _r7_lo
+es1_b  := _r7_b
+es1_t  := _r7_t
+es1_s  := _r7_s
+es1_bx := _r7_bx
+es1_lb := _r7_lb
+if _prev_es1_in and not es1_in and _prev_es1_t >= 1
+    array.unshift(es_hz_bs,  es1_s)
+    array.unshift(es_hz_be,  bar_index)
+    array.unshift(es_hz_hi,  _prev_es1_hi)
+    array.unshift(es_hz_lo,  _prev_es1_lo)
+    array.unshift(es_hz_t,   _prev_es1_t)
+    array.unshift(es_hz_pct, pct_1)
+    array.unshift(es_hz_ts,  time)
+    if array.size(es_hz_bs) > 30
+        array.pop(es_hz_bs)
+        array.pop(es_hz_be)
+        array.pop(es_hz_hi)
+        array.pop(es_hz_lo)
+        array.pop(es_hz_t)
+        array.pop(es_hz_pct)
+        array.pop(es_hz_ts)
+
+_prev_es2_in = es2_in
+_prev_es2_t  = es2_t
+_prev_es2_hi = es2_hi
+_prev_es2_lo = es2_lo
+[_r8_in,_r8_hi,_r8_lo,_r8_b,_r8_t,_r8_s,_r8_bx,_r8_lb,_r8_p] = track(show_es, pct_2,    "ES", es_c, es_h, es_l, es_rhi, es_rlo, 25.0, 50.0, C_ES, es2_in, es2_hi, es2_lo, es2_b, es2_t, es2_s, es2_bx, es2_lb)
+es2_in := _r8_in
+es2_hi := _r8_hi
+es2_lo := _r8_lo
+es2_b  := _r8_b
+es2_t  := _r8_t
+es2_s  := _r8_s
+es2_bx := _r8_bx
+es2_lb := _r8_lb
+if _prev_es2_in and not es2_in and _prev_es2_t >= 1
+    array.unshift(es_hz_bs,  es2_s)
+    array.unshift(es_hz_be,  bar_index)
+    array.unshift(es_hz_hi,  _prev_es2_hi)
+    array.unshift(es_hz_lo,  _prev_es2_lo)
+    array.unshift(es_hz_t,   _prev_es2_t)
+    array.unshift(es_hz_pct, pct_2)
+    array.unshift(es_hz_ts,  time)
+    if array.size(es_hz_bs) > 30
+        array.pop(es_hz_bs)
+        array.pop(es_hz_be)
+        array.pop(es_hz_hi)
+        array.pop(es_hz_lo)
+        array.pop(es_hz_t)
+        array.pop(es_hz_pct)
+        array.pop(es_hz_ts)
+
+_prev_es3_in = es3_in
+_prev_es3_t  = es3_t
+_prev_es3_hi = es3_hi
+_prev_es3_lo = es3_lo
+[_r9_in,_r9_hi,_r9_lo,_r9_b,_r9_t,_r9_s,_r9_bx,_r9_lb,_r9_p] = track(show_es, pct_3,    "ES", es_c, es_h, es_l, es_rhi, es_rlo, 25.0, 50.0, C_ES, es3_in, es3_hi, es3_lo, es3_b, es3_t, es3_s, es3_bx, es3_lb)
+es3_in := _r9_in
+es3_hi := _r9_hi
+es3_lo := _r9_lo
+es3_b  := _r9_b
+es3_t  := _r9_t
+es3_s  := _r9_s
+es3_bx := _r9_bx
+es3_lb := _r9_lb
+if _prev_es3_in and not es3_in and _prev_es3_t >= 1
+    array.unshift(es_hz_bs,  es3_s)
+    array.unshift(es_hz_be,  bar_index)
+    array.unshift(es_hz_hi,  _prev_es3_hi)
+    array.unshift(es_hz_lo,  _prev_es3_lo)
+    array.unshift(es_hz_t,   _prev_es3_t)
+    array.unshift(es_hz_pct, pct_3)
+    array.unshift(es_hz_ts,  time)
+    if array.size(es_hz_bs) > 30
+        array.pop(es_hz_bs)
+        array.pop(es_hz_be)
+        array.pop(es_hz_hi)
+        array.pop(es_hz_lo)
+        array.pop(es_hz_t)
+        array.pop(es_hz_pct)
+        array.pop(es_hz_ts)
+
+_prev_si1_in = si1_in
+_prev_si1_t  = si1_t
+_prev_si1_hi = si1_hi
+_prev_si1_lo = si1_lo
+[_ra_in,_ra_hi,_ra_lo,_ra_b,_ra_t,_ra_s,_ra_bx,_ra_lb,_ra_p] = track(show_si, si_pct_1, "SI", si_c, si_h, si_l, si_rhi, si_rlo, 0.0, 25.0, C_SI, si1_in, si1_hi, si1_lo, si1_b, si1_t, si1_s, si1_bx, si1_lb)
+si1_in := _ra_in
+si1_hi := _ra_hi
+si1_lo := _ra_lo
+si1_b  := _ra_b
+si1_t  := _ra_t
+si1_s  := _ra_s
+si1_bx := _ra_bx
+si1_lb := _ra_lb
+if _prev_si1_in and not si1_in and _prev_si1_t >= 1
+    array.unshift(si_hz_bs,  si1_s)
+    array.unshift(si_hz_be,  bar_index)
+    array.unshift(si_hz_hi,  _prev_si1_hi)
+    array.unshift(si_hz_lo,  _prev_si1_lo)
+    array.unshift(si_hz_t,   _prev_si1_t)
+    array.unshift(si_hz_pct, si_pct_1)
+    array.unshift(si_hz_ts,  time)
+    if array.size(si_hz_bs) > 30
+        array.pop(si_hz_bs)
+        array.pop(si_hz_be)
+        array.pop(si_hz_hi)
+        array.pop(si_hz_lo)
+        array.pop(si_hz_t)
+        array.pop(si_hz_pct)
+        array.pop(si_hz_ts)
+
+_prev_si2_in = si2_in
+_prev_si2_t  = si2_t
+_prev_si2_hi = si2_hi
+_prev_si2_lo = si2_lo
+[_rb_in,_rb_hi,_rb_lo,_rb_b,_rb_t,_rb_s,_rb_bx,_rb_lb,_rb_p] = track(show_si, si_pct_2, "SI", si_c, si_h, si_l, si_rhi, si_rlo, 0.0, 25.0, C_SI, si2_in, si2_hi, si2_lo, si2_b, si2_t, si2_s, si2_bx, si2_lb)
+si2_in := _rb_in
+si2_hi := _rb_hi
+si2_lo := _rb_lo
+si2_b  := _rb_b
+si2_t  := _rb_t
+si2_s  := _rb_s
+si2_bx := _rb_bx
+si2_lb := _rb_lb
+if _prev_si2_in and not si2_in and _prev_si2_t >= 1
+    array.unshift(si_hz_bs,  si2_s)
+    array.unshift(si_hz_be,  bar_index)
+    array.unshift(si_hz_hi,  _prev_si2_hi)
+    array.unshift(si_hz_lo,  _prev_si2_lo)
+    array.unshift(si_hz_t,   _prev_si2_t)
+    array.unshift(si_hz_pct, si_pct_2)
+    array.unshift(si_hz_ts,  time)
+    if array.size(si_hz_bs) > 30
+        array.pop(si_hz_bs)
+        array.pop(si_hz_be)
+        array.pop(si_hz_hi)
+        array.pop(si_hz_lo)
+        array.pop(si_hz_t)
+        array.pop(si_hz_pct)
+        array.pop(si_hz_ts)
+
+_prev_si3_in = si3_in
+_prev_si3_t  = si3_t
+_prev_si3_hi = si3_hi
+_prev_si3_lo = si3_lo
+[_rc_in,_rc_hi,_rc_lo,_rc_b,_rc_t,_rc_s,_rc_bx,_rc_lb,_rc_p] = track(show_si, si_pct_3, "SI", si_c, si_h, si_l, si_rhi, si_rlo, 0.0, 25.0, C_SI, si3_in, si3_hi, si3_lo, si3_b, si3_t, si3_s, si3_bx, si3_lb)
+si3_in := _rc_in
+si3_hi := _rc_hi
+si3_lo := _rc_lo
+si3_b  := _rc_b
+si3_t  := _rc_t
+si3_s  := _rc_s
+si3_bx := _rc_bx
+si3_lb := _rc_lb
+if _prev_si3_in and not si3_in and _prev_si3_t >= 1
+    array.unshift(si_hz_bs,  si3_s)
+    array.unshift(si_hz_be,  bar_index)
+    array.unshift(si_hz_hi,  _prev_si3_hi)
+    array.unshift(si_hz_lo,  _prev_si3_lo)
+    array.unshift(si_hz_t,   _prev_si3_t)
+    array.unshift(si_hz_pct, si_pct_3)
+    array.unshift(si_hz_ts,  time)
+    if array.size(si_hz_bs) > 30
+        array.pop(si_hz_bs)
+        array.pop(si_hz_be)
+        array.pop(si_hz_hi)
+        array.pop(si_hz_lo)
+        array.pop(si_hz_t)
+        array.pop(si_hz_pct)
+        array.pop(si_hz_ts)
+
+
+// ─── PRICE LINES ─────────────────────────────────────────────────────────────
+plot(show_lines and show_cl ? cl_n : na, "CL", color=C_CL, linewidth=1)
+plot(show_lines and show_nq ? nq_n : na, "NQ", color=C_NQ, linewidth=1)
+plot(show_lines and show_es ? es_n : na, "ES", color=C_ES, linewidth=1)
+plot(show_lines and show_si ? si_n : na, "SI", color=C_SI, linewidth=1)
+
+
+// ─── EMA CROSS MARKERS ───────────────────────────────────────────────────────
+// 9/21 crosses on each instrument's normalised price line
+plotshape(show_ema and cl_bull_x,  title="CL 9/21 Bull X", style=shape.triangleup,
+          location=location.absolute, yloc=yloc.price, y=cl_n,
+          color=color.new(C_CL, 0), size=size.tiny)
+plotshape(show_ema and cl_bear_x,  title="CL 9/21 Bear X", style=shape.triangledown,
+          location=location.absolute, yloc=yloc.price, y=cl_n,
+          color=color.new(C_CL, 40), size=size.tiny)
+plotshape(show_ema and nq_bull_x,  title="NQ 9/21 Bull X", style=shape.triangleup,
+          location=location.absolute, yloc=yloc.price, y=nq_n,
+          color=color.new(C_NQ, 0), size=size.tiny)
+plotshape(show_ema and nq_bear_x,  title="NQ 9/21 Bear X", style=shape.triangledown,
+          location=location.absolute, yloc=yloc.price, y=nq_n,
+          color=color.new(C_NQ, 40), size=size.tiny)
+plotshape(show_ema and es_bull_x,  title="ES 9/21 Bull X", style=shape.triangleup,
+          location=location.absolute, yloc=yloc.price, y=es_n,
+          color=color.new(C_ES, 0), size=size.tiny)
+plotshape(show_ema and es_bear_x,  title="ES 9/21 Bear X", style=shape.triangledown,
+          location=location.absolute, yloc=yloc.price, y=es_n,
+          color=color.new(C_ES, 40), size=size.tiny)
+plotshape(show_ema and si_bull_x,  title="SI 9/21 Bull X", style=shape.triangleup,
+          location=location.absolute, yloc=yloc.price, y=si_n,
+          color=color.new(C_SI, 0), size=size.tiny)
+plotshape(show_ema and si_bear_x,  title="SI 9/21 Bear X", style=shape.triangledown,
+          location=location.absolute, yloc=yloc.price, y=si_n,
+          color=color.new(C_SI, 40), size=size.tiny)
+
+// 21/50 cross — circle markers (smaller, distinct from 9/21)
+plotshape(show_ema and cl_bull_x50, title="CL 21/50 Bull X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=cl_n,
+          color=color.new(C_CL, 20), size=size.tiny)
+plotshape(show_ema and cl_bear_x50, title="CL 21/50 Bear X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=cl_n,
+          color=color.new(C_CL, 60), size=size.tiny)
+plotshape(show_ema and nq_bull_x50, title="NQ 21/50 Bull X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=nq_n,
+          color=color.new(C_NQ, 20), size=size.tiny)
+plotshape(show_ema and nq_bear_x50, title="NQ 21/50 Bear X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=nq_n,
+          color=color.new(C_NQ, 60), size=size.tiny)
+plotshape(show_ema and es_bull_x50, title="ES 21/50 Bull X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=es_n,
+          color=color.new(C_ES, 20), size=size.tiny)
+plotshape(show_ema and es_bear_x50, title="ES 21/50 Bear X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=es_n,
+          color=color.new(C_ES, 60), size=size.tiny)
+plotshape(show_ema and si_bull_x50, title="SI 21/50 Bull X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=si_n,
+          color=color.new(C_SI, 20), size=size.tiny)
+plotshape(show_ema and si_bear_x50, title="SI 21/50 Bear X", style=shape.circle,
+          location=location.absolute, yloc=yloc.price, y=si_n,
+          color=color.new(C_SI, 60), size=size.tiny)
+
+hline(75.0, "CL/NQ", color=color.new(color.gray, 70), linestyle=hline.style_dotted)
+hline(50.0, "NQ/ES", color=color.new(color.gray, 70), linestyle=hline.style_dotted)
+hline(25.0, "ES/SI", color=color.new(color.gray, 70), linestyle=hline.style_dotted)
+
+// ─── STATUS LABELS ────────────────────────────────────────────────────────────
+var label lbl_cl = na
+var label lbl_nq = na
+var label lbl_es = na
+var label lbl_si = na
+
+if barstate.islast
+    if not na(lbl_cl)
+        label.delete(lbl_cl)
+    if not na(lbl_nq)
+        label.delete(lbl_nq)
+    if not na(lbl_es)
+        label.delete(lbl_es)
+    if not na(lbl_si)
+        label.delete(lbl_si)
+
+    string cl_z = (cl1_in and cl1_t>=1 ? str.tostring(pct_1,"#.#")+"%" + tier_str(cl1_t) + " " : "") + (cl2_in and cl2_t>=1 ? str.tostring(pct_2,"#.#")+"%" + tier_str(cl2_t) + " " : "") + (cl3_in and cl3_t>=1 ? str.tostring(pct_3,"#.#")+"%" + tier_str(cl3_t) : "")
+    string nq_z = (nq1_in and nq1_t>=1 ? str.tostring(pct_1,"#.#")+"%" + tier_str(nq1_t) + " " : "") + (nq2_in and nq2_t>=1 ? str.tostring(pct_2,"#.#")+"%" + tier_str(nq2_t) + " " : "") + (nq3_in and nq3_t>=1 ? str.tostring(pct_3,"#.#")+"%" + tier_str(nq3_t) : "")
+    string es_z = (es1_in and es1_t>=1 ? str.tostring(pct_1,"#.#")+"%" + tier_str(es1_t) + " " : "") + (es2_in and es2_t>=1 ? str.tostring(pct_2,"#.#")+"%" + tier_str(es2_t) + " " : "") + (es3_in and es3_t>=1 ? str.tostring(pct_3,"#.#")+"%" + tier_str(es3_t) : "")
+
+    string si_z = (si1_in and si1_t>=1 ? str.tostring(si_pct_1,"#.##")+"%" + tier_str(si1_t) + " " : "") + (si2_in and si2_t>=1 ? str.tostring(si_pct_2,"#.##")+"%" + tier_str(si2_t) + " " : "") + (si3_in and si3_t>=1 ? str.tostring(si_pct_3,"#.##")+"%" + tier_str(si3_t) : "")
+    string si_ema_s = show_ema ? "  " + trend_str(si_trend) : ""
+    lbl_si := label.new(bar_index + 2, 12.0, "SI " + str.tostring(si_c,"#.##") + (si_z == "" ? "" : "  " + si_z) + si_ema_s, style=label.style_label_left, color=trend_clr(si_trend), textcolor=color.black, size=size.small)
+    string cl_ema_s = show_ema ? "  " + trend_str(cl_trend) : ""
+    lbl_cl := label.new(bar_index + 2, 95.0, "CL " + str.tostring(cl_c,"#.##") + (cl_z == "" ? "" : "  " + cl_z) + cl_ema_s, style=label.style_label_left, color=trend_clr(cl_trend), textcolor=C_WHITE, size=size.small)
+    string nq_ema_s = show_ema ? "  " + trend_str(nq_trend) : ""
+    lbl_nq := label.new(bar_index + 2, 71.0, "NQ " + str.tostring(nq_c,"#.#")  + (nq_z == "" ? "" : "  " + nq_z) + nq_ema_s, style=label.style_label_left, color=trend_clr(nq_trend), textcolor=C_WHITE, size=size.small)
+    string es_ema_s = show_ema ? "  " + trend_str(es_trend) : ""
+    lbl_es := label.new(bar_index + 2, 46.0, "ES " + str.tostring(es_c,"#.#")  + (es_z == "" ? "" : "  " + es_z) + es_ema_s, style=label.style_label_left, color=trend_clr(es_trend), textcolor=color.black, size=size.small)
+
+// ─── DYNAMIC HISTORY RENDERING ───────────────────────────────────────────────
+// On barstate.islast: find the 3 most recent completed zones per instrument
+// whose stored breakout timestamp falls within the visible chart window.
+// Boxes deleted and redrawn each render — updates as user scrolls/zooms.
+
+render_hist(array<int> hz_bs, array<int> hz_be, array<float> hz_hi, array<float> hz_lo,
+            array<int> hz_t, array<float> hz_pct, array<int> hz_ts,
+            array<box> hbxs, array<label> hlbs,
+            float irhi, float irlo, float blo, float bhi, color icol, string inst_name) =>
+    if array.size(hbxs) > 0
+        for i = 0 to array.size(hbxs) - 1
+            box.delete(array.get(hbxs, i))
+    if array.size(hlbs) > 0
+        for i = 0 to array.size(hlbs) - 1
+            label.delete(array.get(hlbs, i))
+    array.clear(hbxs)
+    array.clear(hlbs)
+
+    int lft   = chart.left_visible_bar_time
+    int rgt   = chart.right_visible_bar_time
+    int drawn = 0
+    int n     = array.size(hz_bs)
+
+    for i = 0 to n - 1
+        if drawn >= 3
+            break
+        int ts_val = array.get(hz_ts, i)
+        if ts_val >= lft and ts_val <= rgt
+            int   bs    = array.get(hz_bs, i)
+            int   be    = array.get(hz_be, i)
+            float rhi   = array.get(hz_hi, i)
+            float rlo   = array.get(hz_lo, i)
+            int   tier  = array.get(hz_t,  i)
+            float pct_v = array.get(hz_pct, i)
+            float nb_hi = norm(rhi, irhi, irlo, blo, bhi)
+            float nb_lo = norm(rlo, irhi, irlo, blo, bhi)
+            float bt    = math.max(nb_hi, nb_lo)
+            float bb    = math.min(nb_hi, nb_lo)
+            color bdr_c  = tier == 3 ? color.new(#9B59B6, 20) : tier == 2 ? color.new(color.orange, 20) : color.new(color.yellow, 25)
+            color fill_c = tier == 3 ? color.new(icol, 88) : tier == 2 ? color.new(icol, 91) : color.new(icol, 94)
+            int   bdr_w  = tier == 3 ? 2 : 1
+            box bx = box.new(bs, bt, be + 5, bb,
+                              border_color=bdr_c, bgcolor=fill_c, border_width=bdr_w,
+                              border_style=line.style_dashed)
+            array.push(hbxs, bx)
+            string lt = inst_name + " " + (tier == 3 ? "S" : tier == 2 ? "A" : "B") + " " + str.tostring(pct_v, "#.##") + "%"
+            label lb = label.new(bs + 1, bt, lt,
+                                  style=label.style_label_lower_right,
+                                  color=bdr_c, textcolor=color.white, size=size.tiny)
+            array.push(hlbs, lb)
+            drawn += 1
+
+if barstate.islast
+    render_hist(cl_hz_bs, cl_hz_be, cl_hz_hi, cl_hz_lo, cl_hz_t, cl_hz_pct, cl_hz_ts, cl_hbxs, cl_hlbs, cl_rhi, cl_rlo, 75.0, 100.0, C_CL, "CL")
+    render_hist(nq_hz_bs, nq_hz_be, nq_hz_hi, nq_hz_lo, nq_hz_t, nq_hz_pct, nq_hz_ts, nq_hbxs, nq_hlbs, nq_rhi, nq_rlo, 50.0,  75.0, C_NQ, "NQ")
+    render_hist(es_hz_bs, es_hz_be, es_hz_hi, es_hz_lo, es_hz_t, es_hz_pct, es_hz_ts, es_hbxs, es_hlbs, es_rhi, es_rlo, 25.0,  50.0, C_ES, "ES")
+    render_hist(si_hz_bs, si_hz_be, si_hz_hi, si_hz_lo, si_hz_t, si_hz_pct, si_hz_ts, si_hbxs, si_hlbs, si_rhi, si_rlo,  0.0,  25.0, C_SI, "SI")
+
+// ─── ALERTS ──────────────────────────────────────────────────────────────────
+bool cl_s = (cl1_in and cl1_t == 3) or (cl2_in and cl2_t == 3) or (cl3_in and cl3_t == 3)
+bool nq_s = (nq1_in and nq1_t == 3) or (nq2_in and nq2_t == 3) or (nq3_in and nq3_t == 3)
+bool es_s = (es1_in and es1_t == 3) or (es2_in and es2_t == 3) or (es3_in and es3_t == 3)
+bool si_s = (si1_in and si1_t == 3) or (si2_in and si2_t == 3) or (si3_in and si3_t == 3)
+
+alertcondition(cl_bull_x or nq_bull_x or es_bull_x or si_bull_x,
+               title="MACRO 9/21 Bullish Cross",
+               message="One or more instruments: 9 EMA crossed above 21 EMA.")
+alertcondition(cl_bear_x or nq_bear_x or es_bear_x or si_bear_x,
+               title="MACRO 9/21 Bearish Cross",
+               message="One or more instruments: 9 EMA crossed below 21 EMA.")
+alertcondition(cl_trend == 2 and nq_trend == 2 and es_trend == 2,
+               title="MACRO ★ Triple Full Bull (9>21>50)",
+               message="CL + NQ + ES all in full bull trend: 9>21>50.")
+alertcondition(cl_trend == -2 and nq_trend == -2 and es_trend == -2,
+               title="MACRO ★ Triple Full Bear (9<21<50)",
+               message="CL + NQ + ES all in full bear trend: 9<21<50.")
+alertcondition(cl_s, title="CL S-Tier Consolidation",
+               message="CL: S-Tier consolidation zone active.")
+alertcondition(nq_s, title="NQ S-Tier Consolidation",
+               message="NQ: S-Tier consolidation zone active.")
+alertcondition(es_s, title="ES S-Tier Consolidation",
+               message="ES: S-Tier consolidation zone active.")
+alertcondition(si_s, title="SI S-Tier Consolidation",
+               message="SI (Silver): S-Tier consolidation zone active.")
+alertcondition(cl_s and nq_s and es_s and si_s,
+               title="MACRO ★ Quad S-Tier Confluence",
+               message="CL + NQ + ES + SI all in S-Tier consolidation. Maximum macro conviction.")
